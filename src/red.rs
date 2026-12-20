@@ -362,6 +362,54 @@ pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
     changes_by(log, names, defined)
 }
 
+/// How many lines each commit adds and removes that `find` reads a name from, newest first, for the commits that do either.
+pub(crate) type Moves = HashMap<String, Vec<(String, u32, u32)>>;
+
+/// The lines added and removed, apart, for the names that `find` reads from the text of a line. Unlike `changes_by`, a commit
+/// that removes one definition of a name and adds another keeps both.
+pub(crate) fn moves_by<'a>(log: &'a str, names: &HashSet<String>, find: impl Fn(&'a str) -> Option<&'a str>) -> Moves {
+    let mut moves = Moves::new();
+    let mut sha = "";
+    for line in log.lines() {
+        if let Some(next) = line.strip_prefix("commit ") {
+            sha = next;
+            continue;
+        }
+        let (added, text) = match line.split_at_checked(1) {
+            Some(("+", text)) => (true, text),
+            Some(("-", text)) => (false, text),
+            _ => continue,
+        };
+        let Some(name) = find(text).filter(|name| names.contains(*name)) else { continue };
+        let of_name = moves.entry(name.to_owned()).or_default();
+        if of_name.last().is_none_or(|(last, ..)| last != sha) {
+            of_name.push((sha.to_owned(), 0, 0));
+        }
+        if let Some((_, a, r)) = of_name.last_mut() {
+            *(if added { a } else { r }) += 1;
+        }
+    }
+    moves
+}
+
+/// `text` as plain text in Markdown: control characters and what isn't ASCII letters or digits, spaces or punctuation are
+/// written out, and every ASCII punctuation mark has a backslash, so that no link, image, mention, issue reference, code span
+/// or workflow command is formed. For text from strangers, such as the title of a commit.
+pub(crate) fn inert(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_punctuation() {
+            out.push('\\');
+            out.push(c);
+        } else if c == ' ' || c.is_ascii_alphanumeric() || (!c.is_ascii() && c.is_alphanumeric()) {
+            out.push(c);
+        } else {
+            out.extend(c.escape_default());
+        }
+    }
+    out
+}
+
 /// The same for the names that `find` reads from the text of a line.
 pub(crate) fn changes_by<'a>(log: &'a str, names: &HashSet<String>, find: impl Fn(&'a str) -> Option<&'a str>) -> Changes {
     let mut changes = Changes::new();
@@ -450,7 +498,7 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     );
     let mut out = String::from("## Main is red\n\n");
     if let [only] = commits {
-        let _ = writeln!(out, "`{}` {} is the only merge in the range.", short(&only.sha), only.subject);
+        let _ = writeln!(out, "`{}` {} is the only merge in the range.", short(&only.sha), inert(&only.subject));
         if !only.notes.is_empty() {
             let _ = writeln!(out, "\n- {}", only.notes.join("\n- "));
         }
@@ -460,7 +508,7 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     } else {
         let _ = writeln!(out, "{} merges in the range, newest first:\n", commits.len());
         for c in commits {
-            let _ = writeln!(out, "- `{}` {}", short(&c.sha), c.subject);
+            let _ = writeln!(out, "- `{}` {}", short(&c.sha), inert(&c.subject));
             for note in &c.notes {
                 let _ = writeln!(out, "  - {note}");
             }
@@ -1002,5 +1050,16 @@ mod tests {
         assert!(of(&commits(1), &[]).is_err(), "no logs");
         assert!(of(&commits(1), &[log("rust", "  \n")]).is_err(), "empty log");
         assert!(of(&commits(1), &[log("", "x")]).is_err(), "empty job");
+    }
+
+    #[test]
+    fn a_title_from_a_stranger_is_plain_text_and_the_moves_keep_both_signs() {
+        let out = inert("![x](https://e.example) @octocat #12 `c` ::error::x\n\u{202e}é");
+        assert_eq!(out, r"\!\[x\]\(https\:\/\/e\.example\) \@octocat \#12 \`c\` \:\:error\:\:x\n\u{202e}é");
+        let log = "commit aa\n-    pub fn old() {}\n+    pub fn old(x: u8) {}\ncommit bb\n+    pub fn old() {}\n";
+        let names: HashSet<String> = ["old".to_owned()].into();
+        let moves = moves_by(log, &names, defined);
+        assert_eq!(moves["old"], [("aa".to_owned(), 1, 1), ("bb".to_owned(), 1, 0)]);
+        assert_eq!(changes(log, &names)["old"], [("bb".to_owned(), 1)], "the net count loses the first");
     }
 }

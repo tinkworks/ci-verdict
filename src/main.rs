@@ -2070,11 +2070,11 @@ fn changed_functions(dir: &Path, base: &str, head: &str, names: &[String]) -> an
 
 /// How the merges after `base` up to `head` changed the definitions of `names`: of items, and of what may be a variant or a
 /// field.
-fn changed_definitions(dir: &Path, base: &str, head: &str, names: &BTreeSet<String>) -> anyhow::Result<(red::Changes, red::Changes)> {
+fn changed_definitions(dir: &Path, base: &str, head: &str, names: &BTreeSet<String>) -> anyhow::Result<(red::Moves, red::Moves)> {
     let words = names.iter().cloned().collect::<Vec<_>>().join("|");
     let patches = patches(dir, base, head, &format!("(^|[^A-Za-z0-9_])({words})([^A-Za-z0-9_]|$)"))?;
     let names: std::collections::HashSet<String> = names.iter().cloned().collect();
-    Ok((red::changes_by(&patches, &names, compile::item), red::changes_by(&patches, &names, compile::member)))
+    Ok((red::moves_by(&patches, &names, compile::item), red::moves_by(&patches, &names, compile::member)))
 }
 
 /// The patches of the Rust files that the merges after `base` up to `head` changed, for the lines that match `pattern`.
@@ -2116,7 +2116,7 @@ fn compile_errors(
     let after_base = logged_at.as_deref().is_some_and(|at| matches!(is_ancestor(dir, base, at), Ok(true)));
     // Blame would pass the lines of those commits on to an older one, which isn't the merge that changed them.
     let ignoring = git_in(dir, &["config", "--get-all", "blame.ignoreRevsFile"]).is_ok_and(|out| out.status.success());
-    let line_of = |place: &compile::Place| match place {
+    let line_of = |place: &compile::Place, source: Option<&str>| match place {
         compile::Place::Missing => compile::Origin::Unknown(compile::NO_PLACE),
         compile::Place::NotAFile => compile::Origin::Unknown(compile::NOT_A_FILE),
         compile::Place::Found { .. } if logged_at.is_none() => {
@@ -2124,7 +2124,7 @@ fn compile_errors(
         }
         compile::Place::Found { .. } if ignoring => compile::Origin::Unknown("`blame.ignoreRevsFile` is set, so blame would skip commits"),
         compile::Place::Found { .. } if !after_base => compile::Origin::Unknown("the commit the log is from isn't after the base"),
-        compile::Place::Found { path, line } => blamed(dir, base, logged_at.as_deref().unwrap_or_default(), path, *line),
+        compile::Place::Found { path, line } => blamed(dir, base, logged_at.as_deref().unwrap_or_default(), path, *line, source),
     };
     let logs = parsed
         .into_iter()
@@ -2132,7 +2132,7 @@ fn compile_errors(
             let blames = found
                 .into_iter()
                 .map(|diagnostic| {
-                    let line = line_of(&diagnostic.place);
+                    let line = line_of(&diagnostic.place, diagnostic.source.as_deref());
                     let quoted = definitions.as_ref().map(|(items, members)| compile::named(&diagnostic.names, &order, items, members));
                     compile::Blame { diagnostic, line, named: quoted }
                 })
@@ -2143,8 +2143,10 @@ fn compile_errors(
     compile::Compile { logged_at, logs }
 }
 
-/// Which merge last changed line `line` of `path` as of `at`, going by the first parents after `base`.
-fn blamed(dir: &Path, base: &str, at: &str, path: &str, line: u32) -> compile::Origin {
+/// Which merge last changed line `line` of `path` as of `at`, going by the first parents after `base`. Only if the line git
+/// blames reads as the line rustc showed (`source`): a log from a job in a subfolder, or from another commit than `at`, has
+/// the numbers of other files.
+fn blamed(dir: &Path, base: &str, at: &str, path: &str, line: u32, source: Option<&str>) -> compile::Origin {
     let range = format!("{line},{line}");
     let out = git_in(dir, &["blame", "--first-parent", "--porcelain", "-L", &range, at, &format!("^{base}"), "--", path]);
     let Ok(out) = out.map_err(|e| eprintln!("ci-verdict: {e:#}")) else {
@@ -2160,8 +2162,11 @@ fn blamed(dir: &Path, base: &str, at: &str, path: &str, line: u32) -> compile::O
         .first()
         .and_then(|l| l.split(' ').next())
         .filter(|sha| [40, 64].contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    let blamed_line = text.lines().find_map(|l| l.strip_prefix('\t')).map(compile::squeeze);
     match sha {
         None => compile::Origin::Unknown("git blame said something unexpected"),
+        Some(_) if source.is_none() => compile::Origin::Unknown(compile::NO_SOURCE),
+        Some(_) if source != blamed_line.as_deref() => compile::Origin::Unknown(compile::OTHER_SOURCE),
         Some(_) if header.contains(&"boundary") => compile::Origin::Unchanged,
         Some(sha) => compile::Origin::Merge(sha.to_ascii_lowercase()),
     }

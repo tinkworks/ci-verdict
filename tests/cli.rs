@@ -566,9 +566,9 @@ fn main_names_the_merges_behind_a_compile_error() {
     assert!(out.contains(&format!("  - that line was last changed by `{b}`\n")), "{out}");
     assert!(out.contains(&format!("  - it quotes `Circle`: `{a}` adds a line that may define it, as a variant or a field\n")), "{out}");
     assert!(out.contains(&format!("  - it quotes `Arc`: `{a}` adds a line that may define it, as a variant or a field\n")), "{out}");
-    assert!(out.contains("  - no merge in the range adds or removes a definition of `Shape`\n"), "{out}");
+    assert!(out.contains("  - no merge in the range adds, removes or changes a line that may define `Shape`\n"), "{out}");
     assert!(
-        out.contains(&format!("  - not the same merge: the error is at a line from `{b}` and names an item from `{a}`\n")),
+        out.contains(&format!("  - not the same merge: the error is at a line from `{b}` and quotes a name that `{a}` also defines\n")),
         "two merges that each build alone: {out}"
     );
     assert!(out.contains(&format!("Lines are read as lines of `{}`", &ids[4][..7])), "{out}");
@@ -576,7 +576,7 @@ fn main_names_the_merges_behind_a_compile_error() {
     assert!(out.contains(&format!("- `{b}` area\n  - last changed `app/src/lib.rs:4`, where `error[E0004]` is\n")), "{out}");
     assert!(
         out.contains(&format!(
-            "- `{a}` add shapes\n  - adds a line that may define the variant or field `Circle`, which `error[E0004]` quotes\n"
+            "- `{a}` add shapes\n  - adds a line that may define the variant or field `Circle`, a name `error[E0004]` quotes\n"
         )),
         "{out}"
     );
@@ -596,7 +596,7 @@ fn main_names_the_merges_behind_a_compile_error() {
     // The line was there at the base of this range: no merge in it changed it. A and the base don't count either.
     let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log"]);
     assert!(out.contains(&format!("that line is unchanged since `{b}`, so no merge in the range last changed it")), "{out}");
-    assert!(out.contains("no merge in the range adds or removes a definition of `Circle`"), "{out}");
+    assert!(out.contains("no merge in the range adds, removes or changes a line that may define `Circle`"), "{out}");
 
     // The same with what GitHub knows: the pull request of `area` last ran before `add shapes` landed.
     let pr = |sha: &str, year: u16, n: u8| {
@@ -664,7 +664,8 @@ fn main_names_a_merge_commit_for_the_line_a_side_branch_changed() {
     git(&root, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
     let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
     let merge = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    std::fs::write(root.join("rust.log"), PAIR_LOG).expect("write");
+    // The log is from the merge, where the line reads as the side branch has it.
+    std::fs::write(root.join("rust.log"), PAIR_LOG.replace("4 |     match s {", "4 |     match *s {")).expect("write");
     let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
     assert!(out.contains(&format!("  - that line was last changed by `{}`\n", &merge[..7])), "the merge, not the commit inside it: {out}");
@@ -3087,4 +3088,110 @@ fn explain_issue_bad_flags_are_exit_2_and_write_nothing() {
         assert!(err.contains(want), "{args:?}: {err}");
         assert!(issue_calls(&world).is_empty(), "{args:?}: {}", issue_calls(&world));
     }
+}
+
+const SAME_NAME_LOG: &str = include_str!("fixtures/rustc-same-name.plain.txt");
+const MOVED_NAME_LOG: &str = include_str!("fixtures/rustc-moved-name.plain.txt");
+
+/// A repository with one commit per step, each step the files it writes; the ids, oldest first.
+fn files_history(name: &str, steps: &[(&str, &[(&str, &str)])]) -> (PathBuf, Vec<String>) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let mut ids = Vec::new();
+    for (subject, files) in steps {
+        for (file, text) in *files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", subject]);
+        let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
+        ids.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+    (root, ids)
+}
+
+const SAME_NAME_HEAD: &str = "pub struct Foo;\npub struct Bar;\nimpl Bar {\n    pub fn create() -> Bar {\n        Bar\n    }\n}\npub fn make() -> Foo {\n    Foo::create()\n}\n";
+
+#[test]
+fn main_says_may_for_a_name_that_another_type_defines() {
+    // `Foo::create` is missing; `Bar::create` was added by another merge. rustc's real error.
+    let before = "pub struct Foo;\npub struct Bar;\npub fn make() -> Foo {\n    Foo\n}\n";
+    let bar = "pub struct Foo;\npub struct Bar;\nimpl Bar {\n    pub fn create() -> Bar {\n        Bar\n    }\n}\npub fn make() -> Foo {\n    Foo\n}\n";
+    let (root, ids) = files_history(
+        "main_same_name",
+        &[("base", &[("src/lib.rs", before)]), ("add bar", &[("src/lib.rs", bar)]), ("use foo", &[("src/lib.rs", SAME_NAME_HEAD)])],
+    );
+    std::fs::write(root.join("rust.log"), SAME_NAME_LOG).expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let (a, b) = (&ids[1][..7], &ids[2][..7]);
+    assert!(out.contains(&format!("  - that line was last changed by `{b}`\n")), "{out}");
+    assert!(out.contains(&format!("  - it quotes `create`: `{a}` adds a line that may define it\n")), "{out}");
+    assert!(out.contains(&format!("quotes a name that `{a}` also defines")), "{out}");
+    assert!(!out.contains("names an item") && !out.contains("adds a definition"), "{out}");
+}
+
+#[test]
+fn main_names_a_merge_that_removes_one_definition_and_adds_another() {
+    let foo = "pub struct Foo;\npub struct Bar;\nimpl Foo {\n    pub fn old() {}\n}\npub fn make() {\n    Foo\n}\n";
+    let bar = "pub struct Foo;\npub struct Bar;\nimpl Bar {\n    pub fn old(_x: u8) {}\n}\npub fn make() {\n    Foo\n}\n";
+    let head = "pub struct Foo;\npub struct Bar;\nimpl Bar {\n    pub fn old(_x: u8) {}\n}\npub fn make() {\n    Foo::old()\n}\n";
+    let (root, ids) = files_history(
+        "main_moved_name",
+        &[("base", &[("src/lib.rs", foo)]), ("move old", &[("src/lib.rs", bar)]), ("call old", &[("src/lib.rs", head)])],
+    );
+    std::fs::write(root.join("rust.log"), MOVED_NAME_LOG).expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let a = &ids[1][..7];
+    assert!(out.contains(&format!("  - it quotes `old`: `{a}` changes a line that may define it\n")), "{out}");
+    assert!(!out.contains("adds, removes or changes a line that may define `old`"), "{out}");
+    assert!(out.contains(&format!("- `{a}` move old\n  - changes a line that may define `old`, a name `error[E0599]` quotes\n")), "{out}");
+}
+
+#[test]
+fn main_does_not_blame_a_line_the_log_does_not_show_in_the_file() {
+    // A job in a folder prints `src/main.rs:9`, and the repository has a `src/main.rs` of its own.
+    let other = "fn main() {}\n\n\n\n\n\n\n\nfn other() {}\n";
+    let steps: [(&str, &[(&str, &str)]); 3] =
+        [("base", &[("src/main.rs", "x\n")]), ("add main", &[("src/main.rs", other)]), ("notes", &[("NOTES", "n\n")])];
+    let (root, ids) = files_history("main_other_place", &steps);
+    let log = SAME_NAME_LOG.replace("src/lib.rs", "src/main.rs");
+    std::fs::write(root.join("rust.log"), &log).expect("write");
+    let (_, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert!(
+        out.contains("can't tell which merge last changed the line: the source line in the log is not that line of the file"),
+        "{out}{err}"
+    );
+    assert!(!out.contains("last changed by"), "{out}");
+    // A log that doesn't show the line can't be checked.
+    let bare = log.lines().filter(|l| !l.starts_with("9 |")).collect::<Vec<_>>().join("\n");
+    std::fs::write(root.join("rust.log"), bare).expect("write");
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert!(out.contains("can't tell which merge last changed the line: the log doesn't show the source line"), "{out}");
+    // `--head` that is not the commit the log is from: the line differs there.
+    let (_, out, _) =
+        ci_verdict_err(&root, &["main", "--base", &ids[0], "--head", &ids[1], "--logged-at", &ids[0], "--log", "rust=rust.log"]);
+    assert!(!out.contains("last changed by"), "{out}");
+}
+
+#[test]
+fn main_writes_the_title_of_a_merge_as_plain_text() {
+    let steps: [(&str, &[(&str, &str)]); 3] = [
+        ("base", &[("a", "1\n")]),
+        ("![x](https://evil.example/p.png) @octocat #12 `code`", &[("a", "2\n")]),
+        ("[l](https://e.example) ::error::boom", &[("a", "3\n")]),
+    ];
+    let (root, ids) = files_history("main_title", &steps);
+    std::fs::write(root.join("rust.log"), RED_LOG).expect("write");
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert!(out.contains(r"- `") && out.contains(r"\!\[x\]\(https\:\/\/evil\.example\/p\.png\) \@octocat \#12 \`code\`"), "{out}");
+    assert!(!out.contains("![x]") && !out.contains("](") && !out.contains(" @octocat") && !out.contains(" ::error"), "{out}");
+    // One merge: the same line.
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[1], "--log", "rust=rust.log"]);
+    assert!(out.contains(r"\[l\]\(https\:\/\/e\.example\) \:\:error\:\:boom is the only merge"), "{out}");
 }

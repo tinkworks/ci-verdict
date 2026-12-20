@@ -6,7 +6,7 @@
 
 use std::fmt::Write;
 
-use crate::red::{Changes, Commit, body, in_name, short};
+use crate::red::{Commit, Moves, body, in_name, short};
 
 /// The errors of one log that are read, and no more: the first of a log are the ones that cause the rest.
 const MAX_ERRORS: usize = 5;
@@ -16,6 +16,9 @@ const MAX_NAMES: usize = 8;
 const MAX_BLOCK: usize = 80;
 /// Reasons the line of an error can't be tied to a merge.
 pub(crate) const NO_PLACE: &str = "the log has no place for it; it may be cut off";
+pub(crate) const NO_SOURCE: &str = "the log doesn't show the source line, so it can't be checked against the file";
+pub(crate) const OTHER_SOURCE: &str =
+    "the source line in the log is not that line of the file at the commit the log is from (a job in a subfolder, or another commit?)";
 pub(crate) const NOT_A_FILE: &str = "its place isn't a file of the repository (generated code, a dependency or the toolchain)";
 
 /// Where rustc says an error is.
@@ -41,6 +44,8 @@ pub(crate) struct Diagnostic {
     pub(crate) names_cut: bool,
     /// It says it originates in a macro, so the cause may not be at its place.
     pub(crate) in_macro: bool,
+    /// The line of source that rustc shows for the place, as text to compare and never to print.
+    pub(crate) source: Option<String>,
 }
 
 /// How the line of an error relates to the merges.
@@ -67,6 +72,8 @@ pub(crate) struct Named {
     pub(crate) name: String,
     pub(crate) added: Vec<(String, Kind)>,
     pub(crate) removed: Vec<(String, Kind)>,
+    /// Merges that both add and remove a line that may define it: a changed signature, or a move.
+    pub(crate) changed: Vec<(String, Kind)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -195,7 +202,11 @@ pub(crate) fn diagnostics(text: &str) -> (Vec<Diagnostic>, usize) {
             quoted_names(label, &mut names, &mut names_cut);
         }
         let in_macro = block.iter().any(|l| l.contains("originates in the macro") || l.contains("in this macro invocation"));
-        let diagnostic = Diagnostic { code, place: place.unwrap_or(Place::Missing), names, names_cut, in_macro };
+        let source = match place {
+            Some(Place::Found { line, .. }) => source_line(&block, line),
+            _ => None,
+        };
+        let diagnostic = Diagnostic { code, place: place.unwrap_or(Place::Missing), names, names_cut, in_macro, source };
         if found.contains(&diagnostic) {
             continue;
         }
@@ -208,23 +219,38 @@ pub(crate) fn diagnostics(text: &str) -> (Vec<Diagnostic>, usize) {
     (found, more)
 }
 
-/// The change to the definitions of `name` that `sha` makes.
-fn net(changes: &Changes, name: &str, sha: &str) -> i32 {
-    changes.get(name).and_then(|of_name| of_name.iter().find(|(by, _)| by == sha)).map_or(0, |(_, n)| *n)
+/// The text of line `line` in the source that rustc shows under an error: `4 |     match s {`. Whitespace is squeezed, since rustc
+/// writes a tab as spaces.
+fn source_line(block: &[&String], line: u32) -> Option<String> {
+    block.iter().find_map(|l| {
+        let (number, text) = l.trim_start().split_once('|')?;
+        (number.trim() == line.to_string()).then(|| squeeze(text))
+    })
 }
 
-/// The merges in `order` that add or remove a definition of each of `names`. `items` and `members` are from
-/// `red::changes_by` for `item` and `member`.
-pub(crate) fn named(names: &[String], order: &[String], items: &Changes, members: &Changes) -> Vec<Named> {
+/// The text with every run of whitespace as one space.
+pub(crate) fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The lines that `sha` adds and removes that may define `name`.
+fn moves(changes: &Moves, name: &str, sha: &str) -> (u32, u32) {
+    changes.get(name).and_then(|of_name| of_name.iter().find(|(by, ..)| by == sha)).map_or((0, 0), |(_, added, removed)| (*added, *removed))
+}
+
+/// The merges in `order` that add, remove or change a line that may define each of `names`. `items` and `members` are from
+/// `red::moves_by` for `item` and `member`.
+pub(crate) fn named(names: &[String], order: &[String], items: &Moves, members: &Moves) -> Vec<Named> {
     let mut all = Vec::new();
     for name in names {
-        let mut of_name = Named { name: name.clone(), added: Vec::new(), removed: Vec::new() };
+        let mut of_name = Named { name: name.clone(), added: Vec::new(), removed: Vec::new(), changed: Vec::new() };
         for sha in order {
-            for (kind, n) in [(Kind::Item, net(items, name, sha)), (Kind::Member, net(members, name, sha))] {
-                match n {
-                    1.. => of_name.added.push((sha.clone(), kind)),
-                    ..=-1 => of_name.removed.push((sha.clone(), kind)),
-                    0 => {}
+            for (kind, (added, removed)) in [(Kind::Item, moves(items, name, sha)), (Kind::Member, moves(members, name, sha))] {
+                match (added, removed) {
+                    (0, 0) => {}
+                    (_, 0) => of_name.added.push((sha.clone(), kind)),
+                    (0, _) => of_name.removed.push((sha.clone(), kind)),
+                    _ => of_name.changed.push((sha.clone(), kind)),
                 }
             }
         }
@@ -314,11 +340,12 @@ pub(crate) fn notes(blames: &[Blame], sha: &str) -> Vec<String> {
         }
         for named in blame.named.iter().flatten() {
             let name = &named.name;
-            for (verb, changes) in [("adds", &named.added), ("removes", &named.removed)] {
+            for (verb, changes) in [("adds", &named.added), ("removes", &named.removed), ("changes", &named.changed)] {
                 for (_, kind) in changes.iter().filter(|(by, _)| by == sha) {
+                    // Names are matched by their last segment alone: another `name` can be what this line defines.
                     notes.push(match kind {
-                        Kind::Item => format!("{verb} a definition of `{name}`, which `{error}` quotes"),
-                        Kind::Member => format!("{verb} a line that may define the variant or field `{name}`, which `{error}` quotes"),
+                        Kind::Item => format!("{verb} a line that may define `{name}`, a name `{error}` quotes"),
+                        Kind::Member => format!("{verb} a line that may define the variant or field `{name}`, a name `{error}` quotes"),
                     });
                 }
             }
@@ -335,7 +362,7 @@ pub(crate) fn changed_names<'a>(blames: &'a [Blame], sha: &str) -> Vec<&'a str> 
     let mut names: Vec<&str> = blames
         .iter()
         .flat_map(|b| b.named.iter().flatten())
-        .filter(|n| n.added.iter().chain(&n.removed).any(|(by, _)| by == sha))
+        .filter(|n| n.added.iter().chain(&n.removed).chain(&n.changed).any(|(by, _)| by == sha))
         .map(|n| n.name.as_str())
         .collect();
     names.sort_unstable();
@@ -392,10 +419,10 @@ pub(crate) fn section(errors: &Errors, commits: &[Commit], base: &str, logged_at
                 let mut unchanged = Vec::new();
                 for n in named {
                     let mut parts = Vec::new();
-                    for (verb, changes) in [("adds", &n.added), ("removes", &n.removed)] {
+                    for (verb, changes) in [("adds", &n.added), ("removes", &n.removed), ("changes", &n.changed)] {
                         for (sha, kind) in changes {
                             let what = match kind {
-                                Kind::Item => "a definition of it",
+                                Kind::Item => "a line that may define it",
                                 Kind::Member => "a line that may define it, as a variant or a field",
                             };
                             parts.push(format!("{} {verb} {what}", merge(sha, commits)));
@@ -409,7 +436,11 @@ pub(crate) fn section(errors: &Errors, commits: &[Commit], base: &str, logged_at
                     }
                 }
                 if !unchanged.is_empty() {
-                    let _ = writeln!(out, "  - no merge in the range adds or removes a definition of {}", names_list(&unchanged));
+                    let _ = writeln!(
+                        out,
+                        "  - no merge in the range adds, removes or changes a line that may define {}",
+                        names_list(&unchanged)
+                    );
                 }
             }
         }
@@ -420,12 +451,12 @@ pub(crate) fn section(errors: &Errors, commits: &[Commit], base: &str, logged_at
             if !different.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  - not the same merge: the error is at a line from {} and names an item from {}",
+                    "  - not the same merge: the error is at a line from {} and quotes a name that {} also defines",
                     merge(line, commits),
                     different.join(", ")
                 );
             } else if !others.is_empty() {
-                let _ = writeln!(out, "  - the same merge changed that line and a definition it quotes");
+                let _ = writeln!(out, "  - the same merge changed that line and a line that may define a name it quotes");
             }
         }
         if d.in_macro {
@@ -648,12 +679,13 @@ mod tests {
             names: strings(&["Circle"]),
             names_cut: false,
             in_macro: false,
+            source: None,
         };
         Blame { diagnostic: d, line, named }
     }
 
     fn added(sha: &str, kind: Kind) -> Named {
-        Named { name: "Circle".into(), added: vec![(sha.to_owned(), kind)], removed: Vec::new() }
+        Named { name: "Circle".into(), added: vec![(sha.to_owned(), kind)], removed: Vec::new(), changed: Vec::new() }
     }
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -670,9 +702,15 @@ mod tests {
         let out = section_of(vec![blame(Origin::Merge(B.into()), Some(vec![added(A, Kind::Member)]))]);
         assert!(out.contains("that line was last changed by `bbbbbbb`"), "{out}");
         assert!(out.contains("`aaaaaaa` adds a line that may define it, as a variant or a field"), "{out}");
-        assert!(out.contains("not the same merge: the error is at a line from `bbbbbbb` and names an item from `aaaaaaa`"), "{out}");
+        assert!(
+            out.contains("not the same merge: the error is at a line from `bbbbbbb` and quotes a name that `aaaaaaa` also defines"),
+            "{out}"
+        );
         let out = section_of(vec![blame(Origin::Merge(B.into()), Some(vec![added(B, Kind::Item)]))]);
-        assert!(out.contains("the same merge changed that line and a definition it quotes") && !out.contains("not the same"), "{out}");
+        assert!(
+            out.contains("the same merge changed that line and a line that may define a name it quotes") && !out.contains("not the same"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -680,9 +718,13 @@ mod tests {
         let out = section_of(vec![blame(Origin::Unknown(NO_PLACE), None)]);
         assert!(out.contains("can't tell which merge last changed the line: the log has no place"), "{out}");
         assert!(out.contains("can't tell which merges define what it quotes"), "{out}");
-        let out = section_of(vec![blame(Origin::Unchanged, Some(vec![Named { name: "Circle".into(), added: vec![], removed: vec![] }]))]);
+        let out = section_of(vec![blame(
+            Origin::Unchanged,
+            Some(vec![Named { name: "Circle".into(), added: vec![], removed: vec![], changed: vec![] }]),
+        )]);
         assert!(
-            out.contains("unchanged since `ccccccc`") && out.contains("no merge in the range adds or removes a definition of `Circle`"),
+            out.contains("unchanged since `ccccccc`")
+                && out.contains("no merge in the range adds, removes or changes a line that may define `Circle`"),
             "{out}"
         );
         // A merge outside the list is named as such.
@@ -695,7 +737,7 @@ mod tests {
     fn the_notes_of_a_merge_say_what_it_did_and_never_more() {
         let blames = vec![blame(Origin::Merge(B.into()), Some(vec![added(A, Kind::Member)]))];
         assert_eq!(notes(&blames, B), ["last changed `app/src/lib.rs:4`, where `error[E0004]` is"]);
-        assert_eq!(notes(&blames, A), ["adds a line that may define the variant or field `Circle`, which `error[E0004]` quotes"]);
+        assert_eq!(notes(&blames, A), ["adds a line that may define the variant or field `Circle`, a name `error[E0004]` quotes"]);
         assert_eq!(notes(&blames, C), Vec::<String>::new());
         assert_eq!(changed_names(&blames, A), ["Circle"]);
         assert_eq!(changed_names(&blames, B), Vec::<&str>::new());
@@ -703,15 +745,48 @@ mod tests {
 
     #[test]
     fn the_merges_that_change_a_name_come_from_the_counts() {
-        let mut items = Changes::new();
-        items.insert("Circle".into(), vec![(A.into(), 1), (C.into(), -1)]);
-        let mut members = Changes::new();
-        members.insert("Circle".into(), vec![(B.into(), 2)]);
+        let mut items = Moves::new();
+        items.insert("Circle".into(), vec![(A.into(), 1, 0), (C.into(), 0, 1), (B.into(), 1, 1)]);
+        let mut members = Moves::new();
+        members.insert("Circle".into(), vec![(B.into(), 2, 0)]);
         let order = vec![C.to_owned(), B.to_owned(), A.to_owned()];
         let got = named(&strings(&["Circle", "Gone"]), &order, &items, &members);
         assert_eq!(got[0].added, [(B.to_owned(), Kind::Member), (A.to_owned(), Kind::Item)]);
         assert_eq!(got[0].removed, [(C.to_owned(), Kind::Item)]);
-        assert!(got[1].added.is_empty() && got[1].removed.is_empty());
+        // One merge that removes a definition and adds another is not "no change".
+        assert_eq!(got[0].changed, [(B.to_owned(), Kind::Item)]);
+        assert!(got[1].added.is_empty() && got[1].removed.is_empty() && got[1].changed.is_empty());
+    }
+
+    #[test]
+    fn a_merge_that_removes_one_definition_and_adds_another_is_named() {
+        let changed = Named { name: "create".into(), added: vec![], removed: vec![], changed: vec![(A.to_owned(), Kind::Item)] };
+        let blames = vec![blame(Origin::Unchanged, Some(vec![changed]))];
+        assert_eq!(notes(&blames, A), ["changes a line that may define `create`, a name `error[E0004]` quotes"]);
+        assert_eq!(changed_names(&blames, A), ["create"]);
+        let out = section_of(blames);
+        assert!(out.contains("`aaaaaaa` changes a line that may define it"), "{out}");
+        assert!(!out.contains("no merge in the range adds"), "{out}");
+    }
+
+    #[test]
+    fn a_name_match_is_only_ever_a_may() {
+        let out = section_of(vec![blame(Origin::Merge(B.into()), Some(vec![added(A, Kind::Item)]))]);
+        assert!(out.contains("`aaaaaaa` adds a line that may define it"), "{out}");
+        assert!(out.contains("and quotes a name that `aaaaaaa` also defines"), "{out}");
+        assert!(!out.contains("names an item") && !out.contains("adds a definition of"), "{out}");
+    }
+
+    #[test]
+    fn the_source_line_of_the_place_is_read_from_the_log() {
+        let (errors, _) = diagnostics(ERRORS);
+        assert_eq!(errors[2].source.as_deref(), Some("match s {"));
+        assert_eq!(errors[0].source.as_deref(), Some("Shape::Triangle(1.0)"));
+        // The log cut after the arrow has none.
+        let at = ERRORS.find("error[E0004]").expect("it is there");
+        let (errors, _) = diagnostics(&ERRORS[..at + 60]);
+        assert_eq!(errors.last().and_then(|d| d.source.clone()), None);
+        assert_eq!(squeeze("\t a   b "), "a b");
     }
 
     #[test]
