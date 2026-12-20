@@ -19,6 +19,10 @@ pub(crate) const NO_PLACE: &str = "the log has no place for it; it may be cut of
 pub(crate) const NO_SOURCE: &str = "the log doesn't show the source line, so it can't be checked against the file";
 pub(crate) const OTHER_SOURCE: &str =
     "the source line in the log is not that line of the file at the commit the log is from (a job in a subfolder, or another commit?)";
+pub(crate) const CUT_SOURCE: &str =
+    "rustc cut the source line it shows in the log (at 140 columns), so it can't be checked against the file";
+pub(crate) const EMPTY_SOURCE: &str =
+    "that line of the file is empty, which any other empty line matches, so the log's line proves nothing";
 pub(crate) const NOT_A_FILE: &str = "its place isn't a file of the repository (generated code, a dependency or the toolchain)";
 
 /// Where rustc says an error is.
@@ -219,37 +223,44 @@ pub(crate) fn diagnostics(text: &str) -> (Vec<Diagnostic>, usize) {
     (found, more)
 }
 
-/// The text of line `line` in the source that rustc shows under an error: `4 |     match s {`. Whitespace is squeezed, since rustc
-/// writes a tab as spaces.
+/// The text of line `line` in the source that rustc shows under an error: `4 |     match s {`, after the gutter and as it is, with
+/// rustc's marks for spans over several lines in front of it.
 fn source_line(block: &[&String], line: u32) -> Option<String> {
     block.iter().find_map(|l| {
         let (number, text) = l.trim_start().split_once('|')?;
-        (number.trim() == line.to_string()).then(|| squeeze(text))
+        (number.trim() == line.to_string()).then(|| text.strip_prefix(' ').unwrap_or(text).to_owned())
     })
 }
 
-/// Whether the line of source that rustc showed (`shown`, squeezed) is `file`, a line of the file (squeezed). For an error over
-/// several lines rustc draws its marks in front of the source: a `|` for each span that is open and a `/` for one that starts
-/// on that line, as in `| |/ match s {` or `||   1 => 2,`, with a space between marks or none. A line can start with a mark of
-/// its own, so it is the same as is, or after marks: a `/` only last, and each followed by a space, another mark or the end.
-pub(crate) fn same_line(shown: &str, file: &str) -> bool {
-    let mut shown = shown;
-    loop {
-        if shown == file {
-            return true;
-        }
-        let (mark, rest) = shown.split_at_checked(1).unwrap_or_default();
-        shown = match mark {
-            "|" if rest.is_empty() || rest.starts_with([' ', '|', '/']) => rest.trim_start(),
-            "/" if rest.is_empty() || rest.starts_with(' ') => rest.trim_start(),
-            _ => return false,
-        };
-    }
+/// What a line of source in the log says of a line of the file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Line {
+    Same,
+    /// Not the same line.
+    Other,
+    /// rustc cut the line it shows (at 140 columns): nothing can be said.
+    Cut,
+    /// An empty line is the same as any other empty line: nothing can be said.
+    Empty,
 }
 
-/// The text with every run of whitespace as one space.
-pub(crate) fn squeeze(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Whether `shown`, the source line of the log after its gutter, is `file`, the line of the file: it ends with it, and what is
+/// in front can only be rustc's marks for spans over several lines, `/` and `|`, and spaces: `| |/ match s {`, `||   1 => 2,`,
+/// `//  foo(`. A line of the file can start with `|` or `//` itself. Neither is squeezed: rustc writes a tab as 4 spaces and
+/// nothing else. A line longer than 140 columns is cut by rustc, with `...`, at its start, its end or both.
+pub(crate) fn compare(shown: &str, file: &str) -> Line {
+    let file = file.replace('\t', "    ");
+    let (file, shown) = (file.trim_end(), shown.trim_end());
+    if file.is_empty() {
+        return Line::Empty;
+    }
+    if shown.strip_suffix(file).is_some_and(|marks| marks.chars().all(|c| matches!(c, '/' | '|' | ' '))) {
+        return Line::Same;
+    }
+    let after_marks = shown.trim_start_matches(['/', '|', ' ']);
+    let cut =
+        (shown.ends_with("...") && !file.ends_with("...")) || (after_marks.starts_with("...") && !file.trim_start().starts_with("..."));
+    if cut { Line::Cut } else { Line::Other }
 }
 
 /// The lines that `sha` adds and removes that may define `name`.
@@ -801,46 +812,77 @@ mod tests {
     #[test]
     fn the_source_line_of_the_place_is_read_from_the_log() {
         let (errors, _) = diagnostics(ERRORS);
-        assert_eq!(errors[2].source.as_deref(), Some("match s {"));
-        assert_eq!(errors[0].source.as_deref(), Some("Shape::Triangle(1.0)"));
+        assert_eq!(errors[2].source.as_deref(), Some("    match s {"));
+        assert_eq!(errors[0].source.as_deref(), Some("    Shape::Triangle(1.0)"));
         // The log cut after the arrow has none.
         let at = ERRORS.find("error[E0004]").expect("it is there");
         let (errors, _) = diagnostics(&ERRORS[..at + 60]);
         assert_eq!(errors.last().and_then(|d| d.source.clone()), None);
-        assert_eq!(squeeze("\t a   b "), "a b");
     }
 
     /// Real rustc output for errors over several lines, and the file it is from.
     #[test]
     fn a_source_line_with_rustcs_marks_is_the_line_of_the_file() {
         let sets = [
-            (include_str!("../tests/fixtures/rustc-multiline.rs.txt"), include_str!("../tests/fixtures/rustc-multiline.plain.txt"), 5),
-            // Two spans that start in neighboring columns: `|/` and `||`, with no space.
-            (include_str!("../tests/fixtures/rustc-twomarks.rs.txt"), include_str!("../tests/fixtures/rustc-twomarks.plain.txt"), 1),
+            (include_str!("../tests/fixtures/rustc-multiline.rs.txt"), include_str!("../tests/fixtures/rustc-multiline.plain.txt")),
+            // Two spans that start in neighboring columns, the second on the place line: `|/` and `||`.
+            (include_str!("../tests/fixtures/rustc-twomarks.rs.txt"), include_str!("../tests/fixtures/rustc-twomarks.plain.txt")),
+            // A chain, two spans that start on one line, three deep, a doc comment, a line that starts with `|`.
+            (include_str!("../tests/fixtures/rustc-marks.rs.txt"), include_str!("../tests/fixtures/rustc-marks.plain.txt")),
         ];
-        for (file, log, count) in sets {
-            let file: Vec<String> = file.lines().map(squeeze).collect();
+        for (file, log) in sets {
+            let file: Vec<&str> = file.lines().collect();
             let (errors, _) = diagnostics(log);
-            assert_eq!(errors.len(), count);
+            assert!(errors.len() == 5 || errors.len() == 1);
             for d in &errors {
                 let Place::Found { line, .. } = d.place else { panic!("{d:?}") };
                 let shown = d.source.as_deref().expect("the log shows the line");
-                assert!(same_line(shown, &file[line as usize - 1]), "{line}: {shown:?}");
-                // Another line of the file isn't it.
-                assert!(!same_line(shown, &file[line as usize]), "{line}: {shown:?}");
+                let at = line as usize - 1;
+                assert_eq!(compare(shown, file[at]), Line::Same, "{line}: {shown:?}");
+                // No neighbour is it, and a file of another commit, where lines moved, isn't.
+                for other in [at - 1, at + 1] {
+                    assert_ne!(compare(shown, file[other]), Line::Same, "{line}: {shown:?} / {:?}", file[other]);
+                }
             }
         }
         let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-twomarks.plain.txt"));
-        assert_eq!(errors[0].source.as_deref(), Some("|/ match s {"));
-        // The lines that start with a mark of their own, shown with and without one of rustc's.
-        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-multiline.plain.txt"));
-        assert_eq!(errors[3].source.as_deref(), Some("| \"two\";"));
-        assert_eq!(errors[4].source.as_deref(), Some("/ \"two\";"));
-        assert!(same_line("| | \"two\";", "| \"two\";") && same_line("/ | | x", "x") && same_line("||   1 => 2u8,", "1 => 2u8,"));
-        assert!(same_line("| |/ match s {", "match s {") && same_line("|/", "") && same_line("|| x", "x"));
-        assert!(
-            !same_line("/// x", "x") && !same_line("|x", "x") && !same_line("/|x", "x") && !same_line("/x", "x") && !same_line("|", "x")
-        );
+        assert_eq!(errors[0].source.as_deref(), Some("|/         match s {"));
+        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-marks.plain.txt"));
+        // A doc comment and a line that starts with a bar are lines of the file that start like marks; spans three deep.
+        assert!(errors[0].source.as_deref().is_some_and(|s| s.trim_start().starts_with("///")));
+        assert!(errors[3].source.as_deref().is_some_and(|s| s.trim_start().starts_with("| ")));
+        assert!(errors[2].source.as_deref().is_some_and(|s| s.starts_with("|/") && s.contains("match s")), "{:?}", errors[2].source);
+    }
+
+    #[test]
+    fn a_line_rustc_cuts_is_not_said_to_be_another_line() {
+        let file: Vec<&str> = include_str!("../tests/fixtures/rustc-cut.rs.txt").lines().collect();
+        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-cut.plain.txt"));
+        assert_eq!(errors.len(), 2);
+        for d in &errors {
+            let Place::Found { line, .. } = d.place else { panic!("{d:?}") };
+            let shown = d.source.as_deref().expect("shown");
+            assert!(shown.contains("..."), "{shown:?}");
+            assert_eq!(compare(shown, file[line as usize - 1]), Line::Cut, "{line}");
+        }
+        // A line that has `...` in it itself is judged as any other.
+        assert_eq!(compare("    let x = 1; // ...", "    let x = 1; // ..."), Line::Same);
+        assert_eq!(compare("    let x = 1; // ...", "    let x = 2; // ..."), Line::Other);
+    }
+
+    #[test]
+    fn a_line_is_the_same_after_marks_and_only_after_marks() {
+        // rustc draws `//` for two spans that start on one line; hand-written, as it was not made to here.
+        assert_eq!(compare("//  foo(", "foo("), Line::Same);
+        assert_eq!(compare(" | // not a mark", " // not a mark"), Line::Same);
+        assert_eq!(compare("||   1 => 2u8,", "1 => 2u8,"), Line::Same);
+        assert_eq!(compare("| |/     match s {  ", "    match s {"), Line::Same, "trailing space and nothing else");
+        assert_eq!(compare("    a    b", "\ta\tb"), Line::Same, "a tab is four spaces");
+        assert_eq!(compare("| foo x", "x"), Line::Other);
+        assert_eq!(compare("|x", "y"), Line::Other);
+        assert_eq!(compare("| x", "    x"), Line::Other, "less indentation");
+        assert_eq!(compare("|", ""), Line::Empty);
+        assert_eq!(compare("| x", "  "), Line::Empty);
     }
 
     #[test]

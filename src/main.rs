@@ -2162,13 +2162,15 @@ fn blamed(dir: &Path, base: &str, at: &str, path: &str, line: u32, source: Optio
         .first()
         .and_then(|l| l.split(' ').next())
         .filter(|sha| [40, 64].contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()));
-    let blamed_line = text.lines().find_map(|l| l.strip_prefix('\t')).map(compile::squeeze);
+    let file_line = text.lines().find_map(|l| l.strip_prefix('\t'));
+    let said = source.zip(file_line).map(|(shown, file)| compile::compare(shown, file));
     match sha {
         None => compile::Origin::Unknown("git blame said something unexpected"),
         Some(_) if source.is_none() => compile::Origin::Unknown(compile::NO_SOURCE),
-        Some(_) if !source.zip(blamed_line.as_deref()).is_some_and(|(shown, file)| compile::same_line(shown, file)) => {
-            compile::Origin::Unknown(compile::OTHER_SOURCE)
-        }
+        Some(_) if said.is_none() => compile::Origin::Unknown("git blame said something unexpected"),
+        Some(_) if said == Some(compile::Line::Empty) => compile::Origin::Unknown(compile::EMPTY_SOURCE),
+        Some(_) if said == Some(compile::Line::Cut) => compile::Origin::Unknown(compile::CUT_SOURCE),
+        Some(_) if said != Some(compile::Line::Same) => compile::Origin::Unknown(compile::OTHER_SOURCE),
         Some(_) if header.contains(&"boundary") => compile::Origin::Unchanged,
         Some(sha) => compile::Origin::Merge(sha.to_ascii_lowercase()),
     }

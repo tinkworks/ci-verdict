@@ -3218,3 +3218,34 @@ fn main_reads_the_line_of_an_error_over_several_lines() {
     assert_eq!(out.matches(&by).count(), 5, "all five errors, even where the place is under a mark: {out}");
     assert!(!out.contains("not that line of the file"), "{out}");
 }
+
+#[test]
+fn main_blames_the_lines_under_every_kind_of_mark_and_says_when_it_can_not_tell() {
+    let marks = include_str!("fixtures/rustc-marks.rs.txt");
+    let cut = include_str!("fixtures/rustc-cut.rs.txt");
+    let steps: [(&str, &[(&str, &str)]); 3] =
+        [("base", &[("src/lib.rs", "x\n")]), ("add marks", &[("src/lib.rs", marks)]), ("add cut", &[("src/lib.rs", cut)])];
+    let (root, ids) = files_history("main_marks", &steps);
+    // The log is from the commit that has the file it was made from.
+    std::fs::write(root.join("rust.log"), include_str!("fixtures/rustc-marks.plain.txt")).expect("write");
+    let args = ["main", "--base", &ids[0], "--head", &ids[1], "--logged-at", &ids[1], "--log", "rust=rust.log"];
+    let (code, out, err) = ci_verdict_err(&root, &args);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let by = format!("  - that line was last changed by `{}`\n", &ids[1][..7]);
+    assert_eq!(out.matches(&by).count(), 5, "{out}");
+    // The same log against the next commit, whose file is another: no merge is named.
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert!(!out.contains("last changed by") && out.contains("not that line of the file"), "{out}");
+    // Lines rustc cuts at 140 columns.
+    std::fs::write(root.join("rust.log"), include_str!("fixtures/rustc-cut.plain.txt")).expect("write");
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert_eq!(out.matches("can't tell which merge last changed the line: rustc cut the source line it shows").count(), 2, "{out}");
+    assert!(!out.contains("not that line of the file") && !out.contains("last changed by"), "{out}");
+    // An empty line proves nothing.
+    std::fs::write(root.join("src/lib.rs"), "a\n\nb\n").expect("write");
+    git(&root, &["commit", "-qam", "empty"]);
+    std::fs::write(root.join("rust.log"), "error[E0425]: cannot find value `zzz` in this scope\n --> src/lib.rs:2:1\n  |\n2 |\n")
+        .expect("write");
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--logged-at", "HEAD", "--log", "rust=rust.log"]);
+    assert!(out.contains("can't tell which merge last changed the line: that line of the file is empty"), "{out}");
+}

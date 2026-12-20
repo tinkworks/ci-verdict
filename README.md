@@ -244,10 +244,10 @@ two ways name different ones.
   repository root; one that isn't a path of it (an absolute path of the toolchain or a dependency, generated code in
   `target`, `..`) or not in that commit is "can't tell". So is a log that stops before the place, a place without its column,
   and a repository with `blame.ignoreRevsFile` set. An error that originates in a macro is named as such: its cause may be
-  where the macro is defined. The report states a merge only if the source line that rustc shows under the place is the
-  line `git blame` reads at that place (after rustc's `/` and `|` marks in front of a source line of an error over several
-  lines); a log that doesn't show it, or from a job in a subfolder or another commit, whose
-  line differs, is "can't tell".
+  where the macro is defined. The report states a merge only if the source line that rustc shows under the place ends with the line `git blame` reads
+  there, with only rustc's marks for spans over several lines (`/`, `|` and spaces) in front of it. Nothing is squeezed, and
+  a tab counts as the 4 spaces rustc writes. A log that doesn't show the line, a log of another commit or from a job in a subfolder, whose line differs, is
+  "can't tell"; so is a line rustc cut at 140 columns, and an empty line of the file, which proves nothing.
 - The names: the last segment of each path in backticks in the error and under it (`Shape::Circle(_)` gives `Circle`, up to
   eight names) is looked for in the Rust files the merges changed. The match is by that last segment alone, so another
   type's `create` matches too: the report always says "may". A merge that adds, removes or both (a changed signature, or a
