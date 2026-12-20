@@ -229,18 +229,21 @@ fn source_line(block: &[&String], line: u32) -> Option<String> {
 }
 
 /// Whether the line of source that rustc showed (`shown`, squeezed) is `file`, a line of the file (squeezed). For an error over
-/// several lines rustc draws its marks in front of the source: `/` where a span starts and `|` where it goes on, one for each
-/// span that is open. A line can start with one of those itself, so it is the same as is, or after any number of marks.
+/// several lines rustc draws its marks in front of the source: a `|` for each span that is open and a `/` for one that starts
+/// on that line, as in `| |/ match s {` or `||   1 => 2,`, with a space between marks or none. A line can start with a mark of
+/// its own, so it is the same as is, or after marks: a `/` only last, and each followed by a space, another mark or the end.
 pub(crate) fn same_line(shown: &str, file: &str) -> bool {
     let mut shown = shown;
     loop {
         if shown == file {
             return true;
         }
-        match shown.strip_prefix(['/', '|']) {
-            Some(rest) if rest.is_empty() || rest.starts_with(' ') => shown = rest.trim_start(),
+        let (mark, rest) = shown.split_at_checked(1).unwrap_or_default();
+        shown = match mark {
+            "|" if rest.is_empty() || rest.starts_with([' ', '|', '/']) => rest.trim_start(),
+            "/" if rest.is_empty() || rest.starts_with(' ') => rest.trim_start(),
             _ => return false,
-        }
+        };
     }
 }
 
@@ -810,20 +813,34 @@ mod tests {
     /// Real rustc output for errors over several lines, and the file it is from.
     #[test]
     fn a_source_line_with_rustcs_marks_is_the_line_of_the_file() {
-        let file: Vec<String> = include_str!("../tests/fixtures/rustc-multiline.rs.txt").lines().map(squeeze).collect();
-        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-multiline.plain.txt"));
-        assert_eq!(errors.len(), 5);
-        for d in &errors {
-            let Place::Found { line, .. } = d.place else { panic!("{d:?}") };
-            let shown = d.source.as_deref().expect("the log shows the line");
-            assert!(same_line(shown, &file[line as usize - 1]), "{line}: {shown:?}");
-            // Another line of the file isn't it.
-            assert!(!same_line(shown, &file[line as usize]), "{line}: {shown:?}");
+        let sets = [
+            (include_str!("../tests/fixtures/rustc-multiline.rs.txt"), include_str!("../tests/fixtures/rustc-multiline.plain.txt"), 5),
+            // Two spans that start in neighboring columns: `|/` and `||`, with no space.
+            (include_str!("../tests/fixtures/rustc-twomarks.rs.txt"), include_str!("../tests/fixtures/rustc-twomarks.plain.txt"), 1),
+        ];
+        for (file, log, count) in sets {
+            let file: Vec<String> = file.lines().map(squeeze).collect();
+            let (errors, _) = diagnostics(log);
+            assert_eq!(errors.len(), count);
+            for d in &errors {
+                let Place::Found { line, .. } = d.place else { panic!("{d:?}") };
+                let shown = d.source.as_deref().expect("the log shows the line");
+                assert!(same_line(shown, &file[line as usize - 1]), "{line}: {shown:?}");
+                // Another line of the file isn't it.
+                assert!(!same_line(shown, &file[line as usize]), "{line}: {shown:?}");
+            }
         }
+        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-twomarks.plain.txt"));
+        assert_eq!(errors[0].source.as_deref(), Some("|/ match s {"));
         // The lines that start with a mark of their own, shown with and without one of rustc's.
+        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-multiline.plain.txt"));
         assert_eq!(errors[3].source.as_deref(), Some("| \"two\";"));
         assert_eq!(errors[4].source.as_deref(), Some("/ \"two\";"));
-        assert!(same_line("| | \"two\";", "| \"two\";") && same_line("/ | | x", "x") && !same_line("/// x", "x") && !same_line("|x", "x"));
+        assert!(same_line("| | \"two\";", "| \"two\";") && same_line("/ | | x", "x") && same_line("||   1 => 2u8,", "1 => 2u8,"));
+        assert!(same_line("| |/ match s {", "match s {") && same_line("|/", "") && same_line("|| x", "x"));
+        assert!(
+            !same_line("/// x", "x") && !same_line("|x", "x") && !same_line("/|x", "x") && !same_line("/x", "x") && !same_line("|", "x")
+        );
     }
 
     #[test]
