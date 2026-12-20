@@ -1,0 +1,109 @@
+error: unused doc comment
+  --> src/lib.rs:33:5
+   |
+33 |     /// a doc comment on a statement
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+34 |     let x = s;
+   |     ---------- rustdoc does not generate documentation for statements
+   |
+   = help: use `//` for a plain comment
+note: the lint level is defined here
+  --> src/lib.rs:1:9
+   |
+ 1 | #![deny(unused_doc_comments)]
+   |         ^^^^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> src/lib.rs:11:16
+   |
+11 |        if s > 2 { match s {
+   |  ______-          ^
+   | | ________________|
+12 | ||             1 => 2u8,
+13 | ||             _ => 3u8,
+14 | ||         }
+   | ||_________^ expected `()`, found `u8`
+15 | |      }
+   | |______- `if` expressions without `else` arms expect their inner expression to be `()`
+   |
+help: consider using a semicolon here
+   |
+14 |         };
+   |          +
+help: you might have meant to return this value
+   |
+11 ~     if s > 2 { return match s {
+12 |             1 => 2u8,
+13 |             _ => 3u8,
+14 ~         };
+   |
+
+error[E0308]: mismatched types
+  --> src/lib.rs:23:13
+   |
+22 | /          if s > 3 {
+23 | |/             match s {
+24 | ||                 4 => 2u8,
+25 | ||                 _ => 3u8,
+26 | ||             }
+   | ||_____________^ expected `()`, found `u8`
+27 | |          }
+   | |__________- `if` expressions without `else` arms expect their inner expression to be `()`
+   |
+help: consider using a semicolon here
+   |
+26 |             };
+   |              +
+help: you might have meant to return this value
+   |
+23 ~             return match s {
+24 |                 4 => 2u8,
+25 |                 _ => 3u8,
+26 ~             };
+   |
+
+error[E0277]: no implementation for `u32 | &str`
+  --> src/lib.rs:40:9
+   |
+39 |     let z: u32 = s
+   |                  -
+40 |         | "two";
+   |         ^ -----
+   |         |
+   |         no implementation for `u32 | &str`
+   |
+   = help: the trait `BitOr<&str>` is not implemented for `u32`
+help: the following other types implement trait `BitOr<Rhs>`
+  --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/bit.rs:278:8
+   |
+   = note: `u32` implements `BitOr`
+  ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/bit.rs:291:0
+   |
+   = note: in this macro invocation
+  --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/internal_macros.rs:22:8
+   |
+   = note: `&u32` implements `BitOr<u32>`
+  ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/internal_macros.rs:33:8
+   |
+   = note: `u32` implements `BitOr<&u32>`
+  ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/internal_macros.rs:44:8
+   |
+   = note: `&u32` implements `BitOr`
+   = note: this error originates in the macro `bitor_impl` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0515]: cannot return value referencing local variable `owned`
+ --> src/lib.rs:4:5
+  |
+4 |       owned.trim()
+  |       ^----
+  |       |
+  |  _____`owned` is borrowed here
+  | |
+5 | |         .trim_start()
+6 | |         .trim_end()
+  | |___________________^ returns a value referencing data owned by the current function
+
+error: aborting due to 5 previous errors
+
+Some errors have detailed explanations: E0277, E0308, E0515.
+For more information about an error, try `rustc --explain E0277`.

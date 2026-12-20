@@ -1,0 +1,13 @@
+error[E0599]: no associated function or constant named `create` found for struct `Foo` in the current scope
+ --> src/lib.rs:9:10
+  |
+1 | pub struct Foo;
+  | -------------- associated function or constant `create` not found for this struct
+...
+9 |     Foo::create()
+  |          ^^^^^^ associated function or constant not found in `Foo`
+
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0599`.

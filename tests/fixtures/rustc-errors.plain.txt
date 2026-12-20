@@ -1,0 +1,60 @@
+   Compiling gen v0.1.0 (/home/runner/work/ws/ws/gen)
+    Checking shapes v0.1.0 (/home/runner/work/ws/ws/shapes)
+    Checking app v0.1.0 (/home/runner/work/ws/ws/app)
+error[E0599]: no variant, associated function, or constant named `Triangle` found for enum `Shape` in the current scope
+  --> app/src/lib.rs:17:12
+   |
+17 |     Shape::Triangle(1.0)
+   |            ^^^^^^^^ variant, associated function, or constant not found in `Shape`
+
+error[E0609]: no field `factor` on type `&Config`
+  --> app/src/lib.rs:21:7
+   |
+21 |     c.factor
+   |       ^^^^^^ unknown field
+   |
+   = note: available field is: `scale`
+
+error[E0004]: non-exhaustive patterns: `&Shape::Circle(_)` and `&Shape::Arc(_)` not covered
+ --> app/src/lib.rs:4:11
+  |
+4 |     match s {
+  |           ^ patterns `&Shape::Circle(_)` and `&Shape::Arc(_)` not covered
+  |
+note: `Shape` defined here
+ --> shapes/src/lib.rs:1:1
+  |
+1 | pub enum Shape {
+  | ^^^^^^^^^^^^^^
+2 |     Square(f64),
+3 |     Circle(f64),
+  |     ------ not covered
+4 |     Arc(f64),
+  |     --- not covered
+  = note: the matched value is of type `&Shape`
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern, a match arm with multiple or-patterns as shown, or multiple match arms
+  |
+5 ~         Shape::Square(a) => a * a,
+6 ~         &Shape::Circle(_) | &Shape::Arc(_) => todo!(),
+  |
+
+Some errors have detailed explanations: E0004, E0599, E0609.
+For more information about an error, try `rustc --explain E0004`.
+error: could not compile `app` (lib) due to 3 previous errors
+warning: build failed, waiting for other jobs to finish...
+error[E0425]: cannot find value `undefined_thing` in this scope
+ --> gen/src/lib.rs:2:28
+  |
+2 | macro_rules! bad { () => { undefined_thing } }
+  |                            ^^^^^^^^^^^^^^^ not found in this scope
+3 | pub fn m() -> u32 { bad!() }
+  |                     ------ in this macro invocation
+
+error[E0425]: cannot find function `missing_fn` in this scope
+ --> /home/runner/work/ws/ws/target/debug/build/gen/e44f32fba349f4a8/out/generated.rs:1:29
+  |
+1 | pub fn generated() -> u32 { missing_fn() }
+  |                             ^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `gen` (lib) due to 2 previous errors

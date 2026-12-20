@@ -1,0 +1,10 @@
+pub fn two_spans(s: u32) -> u8 {
+    let t = 5;
+    if s > 2 {
+        match s {
+            1 => 2u8,
+            _ => 3u8,
+        }
+    }
+    t
+}

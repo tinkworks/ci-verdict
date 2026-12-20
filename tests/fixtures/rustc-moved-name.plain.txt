@@ -1,0 +1,13 @@
+error[E0599]: no associated function or constant named `old` found for struct `Foo` in the current scope
+ --> src/lib.rs:7:10
+  |
+1 | pub struct Foo;
+  | -------------- associated function or constant `old` not found for this struct
+...
+7 |     Foo::old()
+  |          ^^^ associated function or constant not found in `Foo`
+
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0599`.

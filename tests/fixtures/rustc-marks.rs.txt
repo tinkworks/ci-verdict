@@ -1,0 +1,42 @@
+#![deny(unused_doc_comments)]
+pub fn chain(s: &str) -> &str {
+    let owned = String::from(s);
+    owned.trim()
+        .trim_start()
+        .trim_end()
+}
+
+pub fn together(s: u32) -> u8 {
+    let t = 5;
+    if s > 2 { match s {
+            1 => 2u8,
+            _ => 3u8,
+        }
+    }
+    t
+}
+
+pub fn deep(s: u32) -> u8 {
+    let t = 5;
+    if s > 2 {
+        if s > 3 {
+            match s {
+                4 => 2u8,
+                _ => 3u8,
+            }
+        }
+    }
+    t
+}
+
+pub fn doc(s: u32) -> u32 {
+    /// a doc comment on a statement
+    let x = s;
+    x
+}
+
+pub fn bar(s: u32) -> u32 {
+    let z: u32 = s
+        | "two";
+    z
+}

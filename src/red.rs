@@ -6,6 +6,8 @@ use std::fmt::Write;
 
 use anyhow::ensure;
 
+use crate::compile::{self, Compile};
+
 /// A merge on main, as `git log --first-parent` lists it.
 pub(crate) struct Commit {
     pub(crate) sha: String,
@@ -331,7 +333,7 @@ pub(crate) fn failed_tests(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn in_name(c: char) -> bool {
+pub(crate) fn in_name(c: char) -> bool {
     c == '_' || c.is_ascii_alphanumeric()
 }
 
@@ -357,6 +359,61 @@ pub(crate) type Changes = HashMap<String, Vec<(String, i32)>>;
 
 /// The changes to the functions in `names`, from `git log -p --format='commit %H'`. A function that only moved has none.
 pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
+    changes_by(log, names, defined)
+}
+
+/// How many lines each commit adds and removes that `find` reads a name from, newest first, for the commits that do either.
+pub(crate) type Moves = HashMap<String, Vec<(String, u32, u32)>>;
+
+/// The lines added and removed, apart, for the names that `find` reads from the text of a line. Unlike `changes_by`, a commit
+/// that removes one definition of a name and adds another keeps both.
+pub(crate) fn moves_by<'a>(log: &'a str, names: &HashSet<String>, find: impl Fn(&'a str) -> Option<&'a str>) -> Moves {
+    let mut moves = Moves::new();
+    let mut sha = "";
+    for line in log.lines() {
+        if let Some(next) = line.strip_prefix("commit ") {
+            sha = next;
+            continue;
+        }
+        let (added, text) = match line.split_at_checked(1) {
+            Some(("+", text)) => (true, text),
+            Some(("-", text)) => (false, text),
+            _ => continue,
+        };
+        let Some(name) = find(text).filter(|name| names.contains(*name)) else { continue };
+        let of_name = moves.entry(name.to_owned()).or_default();
+        if of_name.last().is_none_or(|(last, ..)| last != sha) {
+            of_name.push((sha.to_owned(), 0, 0));
+        }
+        if let Some((_, a, r)) = of_name.last_mut() {
+            *(if added { a } else { r }) += 1;
+        }
+    }
+    moves
+}
+
+/// `text` as a code span of Markdown, for text from strangers, such as the title of a commit. A code span is not parsed, so it
+/// forms no link, image, mention, issue reference, autolink or e-mail link, which backslashes don't prevent: GitHub links what is
+/// left after they are taken out. The span is closed by a run of backticks as long as its own, and the text has none that long.
+/// Control characters and what isn't ASCII letters or digits, spaces or punctuation are written out, so it is one line.
+pub(crate) fn inert(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_graphic() || c == ' ' || (!c.is_ascii() && c.is_alphanumeric()) {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_default());
+        }
+    }
+    let longest = shown.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    // One space inside each end is dropped by Markdown, and is needed where the text starts or ends with a backtick or a space.
+    let pad = if shown.is_empty() || shown.starts_with(['`', ' ']) || shown.ends_with(['`', ' ']) { " " } else { "" };
+    format!("{fence}{pad}{shown}{pad}{fence}")
+}
+
+/// The same for the names that `find` reads from the text of a line.
+pub(crate) fn changes_by<'a>(log: &'a str, names: &HashSet<String>, find: impl Fn(&'a str) -> Option<&'a str>) -> Changes {
     let mut changes = Changes::new();
     let mut sha = "";
     for line in log.lines() {
@@ -370,7 +427,7 @@ pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
             Some(("-", text)) => (-1, text),
             _ => continue,
         };
-        let Some(name) = defined(text).filter(|name| names.contains(*name)) else { continue };
+        let Some(name) = find(text).filter(|name| names.contains(*name)) else { continue };
         let of_name = changes.entry(name.to_owned()).or_default();
         match of_name.last_mut() {
             Some((last, n)) if last == sha => *n += sign,
@@ -405,7 +462,7 @@ pub(crate) fn functions(names: &[&str]) -> String {
 
 /// The Markdown for the failed `logs`, given the merges after `base`, newest first. Errors when it
 /// can't tell what failed.
-pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log]) -> anyhow::Result<String> {
+pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log], compile: &Compile) -> anyhow::Result<String> {
     ensure!(!commits.is_empty(), "no merges in the range");
     ensure!(!logs.is_empty(), "no logs");
     // Bisecting: the middle merge splits the range in two.
@@ -414,7 +471,7 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     let mut details = String::new();
     let mut on_base = String::new();
     let mut count = 0;
-    for log in logs {
+    for (at, log) in logs.iter().enumerate() {
         ensure!(!log.job.is_empty(), "{}: the job name is empty", log.file);
         ensure!(jobs.insert(&log.job), "{}: the job `{}` is given twice", log.file, log.job);
         ensure!(!log.text.trim().is_empty(), "{}: the log is empty", log.file);
@@ -430,6 +487,9 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
         for command in commands {
             let _ = writeln!(details, "\n```bash\n{command}\n```");
         }
+        if let Some(errors) = compile.logs.get(at) {
+            details += &compile::section(errors, commits, base, compile.logged_at.as_deref());
+        }
     }
     let first = format!(
         "\nFirst ask whether a merge broke it at all: rerun what failed on the last green commit.\n\n\
@@ -440,7 +500,7 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     );
     let mut out = String::from("## Main is red\n\n");
     if let [only] = commits {
-        let _ = writeln!(out, "`{}` {} is the only merge in the range.", short(&only.sha), only.subject);
+        let _ = writeln!(out, "`{}` {} is the only merge in the range.", short(&only.sha), inert(&only.subject));
         if !only.notes.is_empty() {
             let _ = writeln!(out, "\n- {}", only.notes.join("\n- "));
         }
@@ -450,17 +510,20 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     } else {
         let _ = writeln!(out, "{} merges in the range, newest first:\n", commits.len());
         for c in commits {
-            let _ = writeln!(out, "- `{}` {}", short(&c.sha), c.subject);
+            let _ = writeln!(out, "- `{}` {}", short(&c.sha), inert(&c.subject));
             for note in &c.notes {
                 let _ = writeln!(out, "  - {note}");
             }
         }
         out.push_str(&first);
+        // The lines of an error are those of the commit of the log, which a narrower range doesn't move.
+        let has_places = compile.logs.iter().any(|errors| !errors.blames.is_empty());
+        let at = compile.logged_at.as_ref().filter(|_| has_places).map_or(String::new(), |sha| format!(" --logged-at {sha}"));
         let _ = writeln!(
             out,
             "\nThe commands below test `{}`, the middle one. Then run `ci-verdict main` again with the same logs and half the range:\n\n\
-             - it fails there: `--base {base} --head {middle}`\n\
-             - it passes there: `--base {middle} --head {}`",
+             - it fails there: `--base {base} --head {middle}{at}`\n\
+             - it passes there: `--base {middle} --head {}{at}`",
             short(middle),
             commits[0].sha
         );
@@ -498,6 +561,11 @@ mod tests {
     fn commits(n: usize) -> Vec<Commit> {
         // Newest first, like git log.
         (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}"), notes: Vec::new() }).collect()
+    }
+
+    /// The report of logs that have no compile errors to place.
+    fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log]) -> anyhow::Result<String> {
+        super::report(workflow, base, commits, logs, &Compile::default())
     }
 
     fn log(job: &str, text: &str) -> Log {
@@ -860,7 +928,7 @@ mod tests {
             assert!(out.contains(&format!("- it fails there: `--base {BASE} --head {middle}`\n")), "{n}: {out}");
             assert!(out.contains(&format!("- it passes there: `--base {middle} --head {head}`\n")), "{n}: {out}");
             for c in &all {
-                assert!(out.contains(&format!("- `{}` {}\n", &c.sha[..7], c.subject)), "{n}: {out}");
+                assert!(out.contains(&format!("- `{}` `{}`\n", &c.sha[..7], c.subject)), "{n}: {out}");
             }
             assert!(!out.contains("only merge"), "{n}: {out}");
         }
@@ -880,6 +948,20 @@ mod tests {
         assert_eq!(added_only(&changes, &names, "c3"), ["new"], "the others changed before");
         names.clear();
         assert_eq!(added(&changes, &names, "c3"), [""; 0]);
+    }
+
+    #[test]
+    fn a_patch_tells_which_commit_changed_what_else_a_line_defines() {
+        let names: HashSet<String> = ["Circle", "Arc", "Shape", "radius"].map(str::to_owned).into();
+        let patch = "commit c2\n\n@@ -1 +1 @@\n+pub enum Shape {\n-    Arc(f64),\n+    Arc { r: f64 },\n\
+                     commit c1\n\ndiff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n+    Circle(f64),\n+    pub radius: f64,\n";
+        let items = changes_by(patch, &names, crate::compile::item);
+        let members = changes_by(patch, &names, crate::compile::member);
+        assert_eq!(items.get("Shape"), Some(&vec![("c2".to_owned(), 1)]));
+        assert_eq!(members.get("Circle"), Some(&vec![("c1".to_owned(), 1)]));
+        assert_eq!(members.get("radius"), Some(&vec![("c1".to_owned(), 1)]));
+        assert_eq!(members.get("Arc"), Some(&vec![]), "a variant that changed its shape is still there");
+        assert_eq!(items.get("Circle"), None);
     }
 
     #[test]
@@ -970,5 +1052,26 @@ mod tests {
         assert!(of(&commits(1), &[]).is_err(), "no logs");
         assert!(of(&commits(1), &[log("rust", "  \n")]).is_err(), "empty log");
         assert!(of(&commits(1), &[log("", "x")]).is_err(), "empty job");
+    }
+
+    #[test]
+    fn a_title_from_a_stranger_is_one_code_span_and_the_moves_keep_both_signs() {
+        // Whatever it holds is inside a span that nothing in it can close.
+        for title in ["![x](https://e.example) @octocat #12 a@b.com ::error::x", "`", "a `` b ```` c", "``", " ", "", "x`"] {
+            let out = inert(title);
+            let fence: String = out.chars().take_while(|c| *c == '`').collect();
+            assert!(!fence.is_empty() && out.ends_with(&fence), "{out}");
+            let pad = out.len() - 2 * fence.len() - title.len();
+            assert!(pad <= 2 && out[fence.len()..].starts_with(&" ".repeat(pad / 2)), "{out}");
+            let inside = &out[fence.len() + pad / 2..out.len() - fence.len() - pad / 2];
+            assert_eq!(inside, title, "nothing is changed that a code span shows as it is");
+            assert!(inside.split(|c| c != '`').all(|run| run.len() < fence.len()), "{out}");
+        }
+        assert_eq!(inert("a\n\u{202e}é\u{1f600}"), "`a\\n\\u{202e}é\\u{1f600}`");
+        let log = "commit aa\n-    pub fn old() {}\n+    pub fn old(x: u8) {}\ncommit bb\n+    pub fn old() {}\n";
+        let names: HashSet<String> = ["old".to_owned()].into();
+        let moves = moves_by(log, &names, defined);
+        assert_eq!(moves["old"], [("aa".to_owned(), 1, 1), ("bb".to_owned(), 1, 0)]);
+        assert_eq!(changes(log, &names)["old"], [("bb".to_owned(), 1)], "the net count loses the first");
     }
 }

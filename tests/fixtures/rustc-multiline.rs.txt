@@ -1,0 +1,45 @@
+pub fn arms(s: u32) -> u32 {
+    let x: u32 = match s {
+        0 => 1,
+        _ => "two",
+    };
+    x
+}
+
+pub fn branches(s: u32) -> u32 {
+    let y = match s {
+        0 => {
+            if s > 1 {
+                1u8
+            } else {
+                2u32
+            }
+        }
+        _ => 3u16,
+    };
+    y.into()
+}
+
+pub fn wide(s: u32) {
+    let _ = match s {
+        0 => {
+            let a = 1u8;
+            a
+        }
+        _ => {
+            "x"
+        }
+    };
+}
+
+pub fn bar(s: u32) -> u32 {
+    let z: u32 = s
+        | "two";
+    z
+}
+
+pub fn slash(s: u32) -> u32 {
+    let z: u32 = s
+        / "two";
+    z
+}
