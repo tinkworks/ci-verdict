@@ -1,5 +1,6 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
+mod compile;
 mod crates;
 mod explain;
 mod fetch;
@@ -125,13 +126,16 @@ enum Cmd {
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
         /// Gather the inputs of this run of main itself, with `gh` and a clone, instead of `--base` and `--log`.
-        #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["base", "head", "logs", "prs"])]
+        #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["base", "head", "logged_at", "logs", "prs"])]
         fetch: Option<String>,
         /// The last commit that was green.
         #[arg(long, required_unless_present = "fetch")]
         base: Option<String>,
         #[arg(long)]
         head: Option<String>,
+        /// The commit the logs are from, whose lines a compile error points to. Defaults to `--head` if that is not given.
+        #[arg(long, value_name = "REV")]
+        logged_at: Option<String>,
         #[arg(long)]
         workflow: Option<String>,
         /// The log of one failed job, as JOB=FILE. JOB is the workflow's `job` input.
@@ -343,7 +347,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         }
         Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
         Cmd::Workflows { dir, required, outside } => workflows(&dir, required, &outside),
-        Cmd::Main { fetch, base, head, workflow, logs, prs, repo, branch, sha, github_url } => {
+        Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
                 return fetch_main(&run, repo, branch, sha, workflow, github_url);
             }
@@ -357,6 +361,8 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 workflow.as_deref().unwrap_or("ci.yml"),
                 base.as_deref().unwrap_or_default(),
                 head.as_deref().unwrap_or("HEAD"),
+                // Lines are of the red commit, which `--head` is only until the range is narrowed.
+                logged_at.as_deref().or_else(|| head.is_none().then_some("HEAD")),
                 &logs,
                 prs_data.as_deref(),
             )?;
@@ -540,7 +546,15 @@ fn gate_range(
 }
 
 /// The report for `logs` over the merges after `base` up to `head` in `dir`, as Markdown.
-fn main_report(dir: &Path, workflow: &str, base: &str, head: &str, logs: &[red::Log], prs: Option<&[prs::Pr]>) -> anyhow::Result<String> {
+fn main_report(
+    dir: &Path,
+    workflow: &str,
+    base: &str,
+    head: &str,
+    logged_at: Option<&str>,
+    logs: &[red::Log],
+    prs: Option<&[prs::Pr]>,
+) -> anyhow::Result<String> {
     let (base, head) = (commit(dir, base)?, commit(dir, head)?);
     ensure!(is_ancestor(dir, &base, &head)?, "{base} is not an ancestor of {head}");
     let mut merges = merges(dir, &base, &head)?;
@@ -557,10 +571,21 @@ fn main_report(dir: &Path, workflow: &str, base: &str, head: &str, logs: &[red::
             merge.notes.push(format!("adds {}, {what}", red::functions(&names)));
         }
     }
-    if let Some(prs) = prs {
-        how_they_passed(dir, prs, &mut merges, &head, logs, &changes)?;
+    let logged_at = logged_at.map(|rev| commit(dir, rev)).transpose()?;
+    let compile = compile_errors(dir, &base, &head, logged_at, &merges, logs);
+    for merge in &mut merges {
+        for errors in &compile.logs {
+            for note in compile::notes(&errors.blames, &merge.sha) {
+                if !merge.notes.contains(&note) {
+                    merge.notes.push(note);
+                }
+            }
+        }
     }
-    red::report(workflow, &base, &merges, logs)
+    if let Some(prs) = prs {
+        how_they_passed(dir, prs, &mut merges, &head, logs, &changes, &compile)?;
+    }
+    red::report(workflow, &base, &merges, logs, &compile)
 }
 
 /// A flag's value, or the environment variable's when the flag has none. Empty counts as missing.
@@ -652,14 +677,14 @@ fn fetch_main(
         }
     };
     let report = match &prs_data {
-        Some(prs) => match main_report(&dir, &workflow, &base, &sha, &logs, Some(prs)) {
+        Some(prs) => match main_report(&dir, &workflow, &base, &sha, Some(&sha), &logs, Some(prs)) {
             Ok(report) => report,
             Err(e) => {
                 eprintln!("ci-verdict: can't use the merged pull requests ({e:#}), so the report is made without them");
-                main_report(&dir, &workflow, &base, &sha, &logs, None)?
+                main_report(&dir, &workflow, &base, &sha, Some(&sha), &logs, None)?
             }
         },
-        None => main_report(&dir, &workflow, &base, &sha, &logs, None)?,
+        None => main_report(&dir, &workflow, &base, &sha, Some(&sha), &logs, None)?,
     };
 
     if let Some(file) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|value| !value.is_empty()) {
@@ -1971,6 +1996,7 @@ fn how_they_passed(
     head: &str,
     logs: &[red::Log],
     changes: &red::Changes,
+    compile: &compile::Compile,
 ) -> anyhow::Result<()> {
     for log in logs {
         ensure!(prs::knows(prs, &log.job), "no pull request has a check named `{}`", escaped(&log.job));
@@ -1993,7 +2019,7 @@ fn how_they_passed(
             merge.notes.push("not the merge of a pull request in the list".to_owned());
             continue;
         };
-        for (log, failed) in logs.iter().zip(&failed) {
+        for (i, (log, failed)) in logs.iter().zip(&failed).enumerate() {
             let ran = pr.ran(&log.job);
             if ran.is_empty() {
                 merge.notes.push(format!("pull request {} has no check named `{}`", pr.number, log.job));
@@ -2013,6 +2039,14 @@ fn how_they_passed(
                             if !names.is_empty() {
                                 what += &format!(", before `{}` added {}", red::short(sha), red::functions(&names));
                             }
+                            let names = compile.logs.get(i).map_or_else(Vec::new, |errors| compile::changed_names(&errors.blames, sha));
+                            if !names.is_empty() {
+                                let list = compile::names_list(&names);
+                                what += &format!(
+                                    ", before `{}` may have changed a definition of {list}, which a compile error quotes",
+                                    red::short(sha)
+                                );
+                            }
                         }
                         what
                     }
@@ -2029,19 +2063,108 @@ fn changed_functions(dir: &Path, base: &str, head: &str, names: &[String]) -> an
     if names.is_empty() {
         return Ok(red::Changes::new());
     }
+    // Not the names: git refuses a pattern with a few thousand of them.
+    let patches = patches(dir, base, head, "fn +[A-Za-z0-9_]")?;
+    Ok(red::changes(&patches, &names.iter().cloned().collect()))
+}
+
+/// How the merges after `base` up to `head` changed the definitions of `names`: of items, and of what may be a variant or a
+/// field.
+fn changed_definitions(dir: &Path, base: &str, head: &str, names: &BTreeSet<String>) -> anyhow::Result<(red::Changes, red::Changes)> {
+    let words = names.iter().cloned().collect::<Vec<_>>().join("|");
+    let patches = patches(dir, base, head, &format!("(^|[^A-Za-z0-9_])({words})([^A-Za-z0-9_]|$)"))?;
+    let names: std::collections::HashSet<String> = names.iter().cloned().collect();
+    Ok((red::changes_by(&patches, &names, compile::item), red::changes_by(&patches, &names, compile::member)))
+}
+
+/// The patches of the Rust files that the merges after `base` up to `head` changed, for the lines that match `pattern`.
+fn patches(dir: &Path, base: &str, head: &str, pattern: &str) -> anyhow::Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(["log", "--first-parent", "--diff-merges=first-parent", "--no-show-signature", "--format=commit %H"])
         .args(["--unified=0", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "-O/dev/null"])
-        // Not the names: git refuses a pattern with a few thousand of them.
-        .args(["--extended-regexp", "-Gfn +[A-Za-z0-9_]", "--end-of-options", &format!("{base}..{head}"), "--", ":(top)*.rs"])
+        .args(["--extended-regexp", &format!("-G{pattern}"), "--end-of-options", &format!("{base}..{head}"), "--", ":(top)*.rs"])
         // In a partial clone, do without rather than use the network.
         .env("GIT_NO_LAZY_FETCH", "1")
         .output()
         .context("start git")?;
     ensure!(out.status.success(), "git log: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(red::changes(&String::from_utf8_lossy(&out.stdout), &names.iter().cloned().collect()))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The compile errors of `logs`, tied to the merges after `base`: the one that last changed the line of each, as of
+/// `logged_at`, and the ones that changed a definition of a name it quotes.
+fn compile_errors(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    logged_at: Option<String>,
+    merges: &[red::Commit],
+    logs: &[red::Log],
+) -> compile::Compile {
+    let parsed: Vec<_> = logs.iter().map(|log| compile::diagnostics(&log.text)).collect();
+    let names: BTreeSet<String> = parsed.iter().flat_map(|(found, _)| found).flat_map(|d| d.names.iter().cloned()).collect();
+    let definitions = if names.is_empty() {
+        Some(Default::default())
+    } else {
+        changed_definitions(dir, base, head, &names)
+            .inspect_err(|e| eprintln!("ci-verdict: can't tell which merges define what a compile error quotes: {e:#}"))
+            .ok()
+    };
+    let order: Vec<String> = merges.iter().map(|m| m.sha.clone()).collect();
+    let after_base = logged_at.as_deref().is_some_and(|at| matches!(is_ancestor(dir, base, at), Ok(true)));
+    // Blame would pass the lines of those commits on to an older one, which isn't the merge that changed them.
+    let ignoring = git_in(dir, &["config", "--get-all", "blame.ignoreRevsFile"]).is_ok_and(|out| out.status.success());
+    let line_of = |place: &compile::Place| match place {
+        compile::Place::Missing => compile::Origin::Unknown(compile::NO_PLACE),
+        compile::Place::NotAFile => compile::Origin::Unknown(compile::NOT_A_FILE),
+        compile::Place::Found { .. } if logged_at.is_none() => {
+            compile::Origin::Unknown("the commit the log is from isn't known: give `--logged-at`")
+        }
+        compile::Place::Found { .. } if ignoring => compile::Origin::Unknown("`blame.ignoreRevsFile` is set, so blame would skip commits"),
+        compile::Place::Found { .. } if !after_base => compile::Origin::Unknown("the commit the log is from isn't after the base"),
+        compile::Place::Found { path, line } => blamed(dir, base, logged_at.as_deref().unwrap_or_default(), path, *line),
+    };
+    let logs = parsed
+        .into_iter()
+        .map(|(found, more)| {
+            let blames = found
+                .into_iter()
+                .map(|diagnostic| {
+                    let line = line_of(&diagnostic.place);
+                    let quoted = definitions.as_ref().map(|(items, members)| compile::named(&diagnostic.names, &order, items, members));
+                    compile::Blame { diagnostic, line, named: quoted }
+                })
+                .collect();
+            compile::Errors { blames, more }
+        })
+        .collect();
+    compile::Compile { logged_at, logs }
+}
+
+/// Which merge last changed line `line` of `path` as of `at`, going by the first parents after `base`.
+fn blamed(dir: &Path, base: &str, at: &str, path: &str, line: u32) -> compile::Origin {
+    let range = format!("{line},{line}");
+    let out = git_in(dir, &["blame", "--first-parent", "--porcelain", "-L", &range, at, &format!("^{base}"), "--", path]);
+    let Ok(out) = out.map_err(|e| eprintln!("ci-verdict: {e:#}")) else {
+        return compile::Origin::Unknown("git couldn't be run");
+    };
+    if !out.status.success() {
+        return compile::Origin::Unknown("the file or the line isn't in the repository at that commit");
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The header ends where the line of the file starts, with a tab.
+    let header: Vec<&str> = text.lines().take_while(|l| !l.starts_with('\t')).collect();
+    let sha = header
+        .first()
+        .and_then(|l| l.split(' ').next())
+        .filter(|sha| [40, 64].contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    match sha {
+        None => compile::Origin::Unknown("git blame said something unexpected"),
+        Some(_) if header.contains(&"boundary") => compile::Origin::Unchanged,
+        Some(sha) => compile::Origin::Merge(sha.to_ascii_lowercase()),
+    }
 }
 
 /// The commits on main up to `head` that landed after `time`, newest first.

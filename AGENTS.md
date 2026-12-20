@@ -15,6 +15,9 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/result.rs`: the plan against GitHub's `needs`, and the summary.
 - `src/gate.rs`: the plan-less required check against GitHub's `needs` (the command's own, driven by `main.rs` with the inputs and the push range from `src/fetch.rs`).
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
+- `src/compile.rs`: the compile errors in a log (`-->` place, quoted names) and what blame and the patches say of them, as
+  text. A suspect is not a culprit: where the log or the history doesn't settle it, it says "can't tell". No git; `src/main.rs`
+  asks git.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
   in. The token goes through the environment, never an argument. It also makes the writes `explain-issue` is run for

@@ -227,10 +227,32 @@ ci-verdict main --base <last green sha> --log rust=rust.log
 It prints the merges since that commit, and first the `gh workflow run` command that reruns the failed job on that
 commit: if it fails there too, something outside the repository changed, or a merge changed the workflow itself. Then, for each failed
 nextest test, it prints the command that reruns it alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
-`--head` for the next step, until one merge is left. `--head` defaults to `HEAD` and `--workflow` to `ci.yml`.
+`--head` for the next step, until one merge is left. `--head` defaults to `HEAD`, `--logged-at` (the commit the logs are from, for compile errors) to `--head` when that is not given, and `--workflow` to `ci.yml`.
 
 A merge that adds a function with the name of a failed test says so. It may not be the one to blame: the code the test
 checks may have changed in another merge.
+
+When the log has compile errors (`error[E0004]: ...` followed by `--> path:line:col`; the first five of a log are read), each
+merge says what it did to them, and the job's section ties the error to merges in two ways. A merge named is a suspect, not
+a culprit: two merges that each build alone can break the build together, and the report says "not the same merge" when the
+two ways name different ones.
+
+- The line: `git blame` on that line, as of the commit the log is from, following first parents and stopping at `--base`,
+  names the merge that last changed it, or says nothing in the range did. The lines are those of `--logged-at`, which is
+  `--head` when `--head` is not given and `--sha` with `--fetch`. With a narrower `--head` and no `--logged-at` the report
+  says it can't tell, and the commands it prints for the next round add `--logged-at`. The path is read relative to the
+  repository root; one that isn't a path of it (an absolute path of the toolchain or a dependency, generated code in
+  `target`, `..`) or not in that commit is "can't tell". So is a log that stops before the place, a place without its column,
+  and a repository with `blame.ignoreRevsFile` set. An error that originates in a macro is named as such: its cause may be
+  where the macro is defined.
+- The names: the last segment of each path in backticks in the error and under it (`Shape::Circle(_)` gives `Circle`, up to
+  eight names) is looked for in the Rust files the merges changed. A merge that adds or removes a line defining it as an
+  `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `mod`, `union` or `macro_rules!` is named; so is one that adds or
+  removes a line that has the shape of a variant or a field, which an expression has too, so the report says "may". A name
+  that no merge changed is said so.
+
+With `--prs`, a pull request whose run passed before such a merge landed says "may have changed a definition of ...". Only
+file paths, line numbers, error codes and names made of letters, digits and `_` from the log are printed.
 
 A pull request can be green and still break main. To see how, add what GitHub knows about the pull requests:
 

@@ -512,6 +512,164 @@ fn main_names_the_merge_that_added_the_failed_test() {
     assert!(out.contains("c7") && !out.contains("adds `fn"), "{out}");
 }
 
+/// A real `cargo check` log of two merges that each build alone and not together: one adds `Circle` and `Arc` to an enum, the
+/// other adds a `match` on it that doesn't have them.
+const PAIR_LOG: &str = include_str!("fixtures/rustc-pair.plain.txt");
+/// A real log with errors in two crates, in a macro and in generated code.
+const ERRORS_LOG: &str = include_str!("fixtures/rustc-errors.plain.txt");
+
+/// The history of `PAIR_LOG`: `base`, `add shapes` (A), `notes`, `area` (B) and `more notes`, oldest first, as full ids.
+fn pair_history(name: &str) -> (PathBuf, Vec<String>) {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("shapes/src")).expect("mkdir");
+    std::fs::create_dir_all(root.join("app/src")).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let steps: [(&str, &[(&str, &str)]); 5] = [
+        ("base", &[("shapes/src/lib.rs", "pub enum Shape {\n    Square(f64),\n}\n"), ("app/src/lib.rs", "pub fn nothing() {}\n")]),
+        ("add shapes", &[("shapes/src/lib.rs", "pub enum Shape {\n    Square(f64),\n    Circle(f64),\n    Arc(f64),\n}\n")]),
+        ("notes", &[("NOTES", "notes\n")]),
+        (
+            "area",
+            &[(
+                "app/src/lib.rs",
+                "use shapes::Shape;\n\npub fn area(s: &Shape) -> f64 {\n    match s {\n        Shape::Square(a) => a * a,\n    }\n}\n",
+            )],
+        ),
+        ("more notes", &[("NOTES", "notes\nmore\n")]),
+    ];
+    let mut ids = Vec::new();
+    for (subject, files) in steps {
+        for (file, text) in files {
+            std::fs::write(root.join(file), text).expect("write");
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", subject]);
+        let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
+        ids.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+    (root, ids)
+}
+
+#[test]
+fn main_names_the_merges_behind_a_compile_error() {
+    let (root, ids) = pair_history("main_compile_error");
+    let (a, b) = (&ids[1][..7], &ids[3][..7]);
+    std::fs::write(root.join("rust.log"), PAIR_LOG).expect("write");
+    // A patch must read the same whatever git is set to show.
+    for (key, value) in [("color.ui", "always"), ("diff.orderFile", "gone"), ("diff.external", "false")] {
+        git(&root, &["config", key, value]);
+    }
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains("- `error[E0004]` at `app/src/lib.rs:4`:\n  - that line was last changed by `"), "{out}");
+    assert!(out.contains(&format!("  - that line was last changed by `{b}`\n")), "{out}");
+    assert!(out.contains(&format!("  - it quotes `Circle`: `{a}` adds a line that may define it, as a variant or a field\n")), "{out}");
+    assert!(out.contains(&format!("  - it quotes `Arc`: `{a}` adds a line that may define it, as a variant or a field\n")), "{out}");
+    assert!(out.contains("  - no merge in the range adds or removes a definition of `Shape`\n"), "{out}");
+    assert!(
+        out.contains(&format!("  - not the same merge: the error is at a line from `{b}` and names an item from `{a}`\n")),
+        "two merges that each build alone: {out}"
+    );
+    assert!(out.contains(&format!("Lines are read as lines of `{}`", &ids[4][..7])), "{out}");
+    // Each merge says what it did, and the others say nothing.
+    assert!(out.contains(&format!("- `{b}` area\n  - last changed `app/src/lib.rs:4`, where `error[E0004]` is\n")), "{out}");
+    assert!(
+        out.contains(&format!(
+            "- `{a}` add shapes\n  - adds a line that may define the variant or field `Circle`, which `error[E0004]` quotes\n"
+        )),
+        "{out}"
+    );
+    assert!(out.contains(&format!("- `{}` notes\n- `{a}`", &ids[2][..7])) && out.contains(&format!("more notes\n- `{b}`")), "{out}");
+    // The next round reads the same lines of the same commit.
+    assert!(out.contains(&format!("`--base {} --head {} --logged-at {}`", ids[0], ids[2], ids[4])), "{out}");
+
+    // Narrowed: the log is still from the last commit, and says so.
+    let head = &ids[3];
+    let (_, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--head", head, "--log", "rust=rust.log"]);
+    assert!(out.contains("can't tell which merge last changed the line: the commit the log is from isn't known"), "{out}{err}");
+    assert!(out.contains(&format!("`{a}` adds a line that may define it")), "the names need no commit: {out}");
+    assert!(!out.contains("last changed by"), "{out}");
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--head", head, "--logged-at", &ids[4], "--log", "rust=rust.log"]);
+    assert!(out.contains(&format!("  - that line was last changed by `{b}`\n")), "{out}");
+
+    // The line was there at the base of this range: no merge in it changed it. A and the base don't count either.
+    let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log"]);
+    assert!(out.contains(&format!("that line is unchanged since `{b}`, so no merge in the range last changed it")), "{out}");
+    assert!(out.contains("no merge in the range adds or removes a definition of `Circle`"), "{out}");
+
+    // The same with what GitHub knows: the pull request of `area` last ran before `add shapes` landed.
+    let pr = |sha: &str, year: u16, n: u8| {
+        let check = format!(r#"{{"name":"rust","conclusion":"SUCCESS","startedAt":"{year}-01-01T00:00:00Z"}}"#);
+        format!(r#"{{"number":{n},"mergeCommit":{{"oid":"{sha}"}},"statusCheckRollup":[{check}]}}"#)
+    };
+    let prs = [pr(&ids[1], 2099, 1), pr(&ids[2], 2099, 2), pr(&ids[3], 2001, 3), pr(&ids[4], 2099, 4)].join(",");
+    std::fs::write(root.join("prs.json"), format!("[{prs}]")).expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log", "--prs", "prs.json"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let note = format!(", before `{a}` may have changed a definition of `Arc`, `Circle`, which a compile error quotes\n");
+    let notes: Vec<bool> = out.split_inclusive('\n').filter(|l| l.contains("on pull request")).map(|l| l.ends_with(&note)).collect();
+    assert_eq!(notes, [false, true, false, false], "newest first: {out}");
+}
+
+#[test]
+fn main_does_not_guess_about_a_compile_error_it_can_not_place() {
+    let (root, ids) = pair_history("main_compile_error_unplaced");
+    let base = ids[0].as_str();
+    let run = |log: &str| {
+        std::fs::write(root.join("rust.log"), log).expect("write");
+        let (code, out, err) = ci_verdict_err(&root, &["main", "--base", base, "--log", "rust=rust.log"]);
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+        out
+    };
+    // A log that stops in the middle of the error, or of its place.
+    let at = PAIR_LOG.find(" --> app").expect("an arrow");
+    let out = run(&PAIR_LOG[..at]);
+    assert!(out.contains("can't tell which merge last changed the line: the log has no place for it; it may be cut off"), "{out}");
+    let out = run(&PAIR_LOG[..at + 20]);
+    assert!(out.contains("the log has no place for it"), "a line cut short is not a line: {out}");
+    // Errors from another target: backslashes in the path, and a path of the toolchain.
+    let out = run(&PAIR_LOG.replace("app/src/lib.rs:4:11", "app\\src\\lib.rs:4:11"));
+    assert!(out.contains("`error[E0004]` at `app/src/lib.rs:4`:\n  - that line was last changed by `"), "{out}");
+    let out = run(&PAIR_LOG.replace("app/src/lib.rs:4:11", "/rustc/0123/library/core/src/option.rs:4:11"));
+    assert!(out.contains("can't tell which merge last changed the line: its place isn't a file of the repository"), "{out}");
+    // Errors in other crates, a macro and generated code, of files this history doesn't have.
+    let out = run(ERRORS_LOG);
+    assert!(out.contains("the file or the line isn't in the repository at that commit"), "{out}");
+    assert!(out.contains("its place isn't a file of the repository (generated code"), "{out}");
+    assert!(out.contains("it originates in a macro"), "{out}");
+    // A name nobody defines, and a log that is not rustc's.
+    let out = run("error: could not compile `x` (lib) due to 1 previous error\n");
+    assert!(!out.contains("compile errors"), "{out}");
+    // Text in an error is never put into the report.
+    let out = run("error[E0004]: `[a](https://evil.example)` @octocat ::error::boom\n --> app/src/lib.rs:4:11\n  |\n");
+    assert!(!out.contains("octocat") || out.contains("`octocat`"), "{out}");
+    assert!(!out.contains("](") && !out.lines().any(|l| l.starts_with("::")), "{out}");
+    // Blame that skips commits would name an older merge for a line.
+    git(&root, &["config", "blame.ignoreRevsFile", "gone"]);
+    let out = run(PAIR_LOG);
+    assert!(out.contains("can't tell which merge last changed the line: `blame.ignoreRevsFile` is set"), "{out}");
+    assert!(!out.contains("last changed by") && out.contains(&format!("`{}` adds a line", &ids[1][..7])), "{out}");
+}
+
+#[test]
+fn main_names_a_merge_commit_for_the_line_a_side_branch_changed() {
+    let (root, ids) = pair_history("main_compile_error_merge_commit");
+    git(&root, &["checkout", "-q", "-b", "side", &ids[3]]);
+    let file = root.join("app/src/lib.rs");
+    let text = std::fs::read_to_string(&file).expect("read").replace("    match s {", "    match *s {");
+    std::fs::write(&file, text).expect("write");
+    git(&root, &["commit", "-qam", "side change"]);
+    git(&root, &["checkout", "-q", "-"]);
+    git(&root, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+    let out = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&root).output().expect("git");
+    let merge = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    std::fs::write(root.join("rust.log"), PAIR_LOG).expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.contains(&format!("  - that line was last changed by `{}`\n", &merge[..7])), "the merge, not the commit inside it: {out}");
+}
+
 #[test]
 fn main_reads_the_merges_whatever_git_is_set_to_show() {
     let (root, ids) = history("main_signatures");

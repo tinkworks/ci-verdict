@@ -6,6 +6,8 @@ use std::fmt::Write;
 
 use anyhow::ensure;
 
+use crate::compile::{self, Compile};
+
 /// A merge on main, as `git log --first-parent` lists it.
 pub(crate) struct Commit {
     pub(crate) sha: String,
@@ -331,7 +333,7 @@ pub(crate) fn failed_tests(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn in_name(c: char) -> bool {
+pub(crate) fn in_name(c: char) -> bool {
     c == '_' || c.is_ascii_alphanumeric()
 }
 
@@ -357,6 +359,11 @@ pub(crate) type Changes = HashMap<String, Vec<(String, i32)>>;
 
 /// The changes to the functions in `names`, from `git log -p --format='commit %H'`. A function that only moved has none.
 pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
+    changes_by(log, names, defined)
+}
+
+/// The same for the names that `find` reads from the text of a line.
+pub(crate) fn changes_by<'a>(log: &'a str, names: &HashSet<String>, find: impl Fn(&'a str) -> Option<&'a str>) -> Changes {
     let mut changes = Changes::new();
     let mut sha = "";
     for line in log.lines() {
@@ -370,7 +377,7 @@ pub(crate) fn changes(log: &str, names: &HashSet<String>) -> Changes {
             Some(("-", text)) => (-1, text),
             _ => continue,
         };
-        let Some(name) = defined(text).filter(|name| names.contains(*name)) else { continue };
+        let Some(name) = find(text).filter(|name| names.contains(*name)) else { continue };
         let of_name = changes.entry(name.to_owned()).or_default();
         match of_name.last_mut() {
             Some((last, n)) if last == sha => *n += sign,
@@ -405,7 +412,7 @@ pub(crate) fn functions(names: &[&str]) -> String {
 
 /// The Markdown for the failed `logs`, given the merges after `base`, newest first. Errors when it
 /// can't tell what failed.
-pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log]) -> anyhow::Result<String> {
+pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log], compile: &Compile) -> anyhow::Result<String> {
     ensure!(!commits.is_empty(), "no merges in the range");
     ensure!(!logs.is_empty(), "no logs");
     // Bisecting: the middle merge splits the range in two.
@@ -414,7 +421,7 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
     let mut details = String::new();
     let mut on_base = String::new();
     let mut count = 0;
-    for log in logs {
+    for (at, log) in logs.iter().enumerate() {
         ensure!(!log.job.is_empty(), "{}: the job name is empty", log.file);
         ensure!(jobs.insert(&log.job), "{}: the job `{}` is given twice", log.file, log.job);
         ensure!(!log.text.trim().is_empty(), "{}: the log is empty", log.file);
@@ -429,6 +436,9 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
         }
         for command in commands {
             let _ = writeln!(details, "\n```bash\n{command}\n```");
+        }
+        if let Some(errors) = compile.logs.get(at) {
+            details += &compile::section(errors, commits, base, compile.logged_at.as_deref());
         }
     }
     let first = format!(
@@ -456,11 +466,14 @@ pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log
             }
         }
         out.push_str(&first);
+        // The lines of an error are those of the commit of the log, which a narrower range doesn't move.
+        let has_places = compile.logs.iter().any(|errors| !errors.blames.is_empty());
+        let at = compile.logged_at.as_ref().filter(|_| has_places).map_or(String::new(), |sha| format!(" --logged-at {sha}"));
         let _ = writeln!(
             out,
             "\nThe commands below test `{}`, the middle one. Then run `ci-verdict main` again with the same logs and half the range:\n\n\
-             - it fails there: `--base {base} --head {middle}`\n\
-             - it passes there: `--base {middle} --head {}`",
+             - it fails there: `--base {base} --head {middle}{at}`\n\
+             - it passes there: `--base {middle} --head {}{at}`",
             short(middle),
             commits[0].sha
         );
@@ -498,6 +511,11 @@ mod tests {
     fn commits(n: usize) -> Vec<Commit> {
         // Newest first, like git log.
         (0..n).rev().map(|i| Commit { sha: format!("{i:040x}"), subject: format!("merge {i}"), notes: Vec::new() }).collect()
+    }
+
+    /// The report of logs that have no compile errors to place.
+    fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log]) -> anyhow::Result<String> {
+        super::report(workflow, base, commits, logs, &Compile::default())
     }
 
     fn log(job: &str, text: &str) -> Log {
@@ -880,6 +898,20 @@ mod tests {
         assert_eq!(added_only(&changes, &names, "c3"), ["new"], "the others changed before");
         names.clear();
         assert_eq!(added(&changes, &names, "c3"), [""; 0]);
+    }
+
+    #[test]
+    fn a_patch_tells_which_commit_changed_what_else_a_line_defines() {
+        let names: HashSet<String> = ["Circle", "Arc", "Shape", "radius"].map(str::to_owned).into();
+        let patch = "commit c2\n\n@@ -1 +1 @@\n+pub enum Shape {\n-    Arc(f64),\n+    Arc { r: f64 },\n\
+                     commit c1\n\ndiff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n+    Circle(f64),\n+    pub radius: f64,\n";
+        let items = changes_by(patch, &names, crate::compile::item);
+        let members = changes_by(patch, &names, crate::compile::member);
+        assert_eq!(items.get("Shape"), Some(&vec![("c2".to_owned(), 1)]));
+        assert_eq!(members.get("Circle"), Some(&vec![("c1".to_owned(), 1)]));
+        assert_eq!(members.get("radius"), Some(&vec![("c1".to_owned(), 1)]));
+        assert_eq!(members.get("Arc"), Some(&vec![]), "a variant that changed its shape is still there");
+        assert_eq!(items.get("Circle"), None);
     }
 
     #[test]
