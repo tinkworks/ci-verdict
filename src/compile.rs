@@ -839,7 +839,7 @@ mod tests {
                 let shown = d.source.as_deref().expect("the log shows the line");
                 let at = line as usize - 1;
                 assert_eq!(compare(shown, file[at]), Line::Same, "{line}: {shown:?}");
-                // No neighbour is it, and a file of another commit, where lines moved, isn't.
+                // No neighbor is it, and a file of another commit, where lines moved, isn't.
                 for other in [at - 1, at + 1] {
                     assert_ne!(compare(shown, file[other]), Line::Same, "{line}: {shown:?} / {:?}", file[other]);
                 }
