@@ -105,10 +105,15 @@ jobs:
       # A filter that matches no test fails the run.
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
       # The library alone, as a program that links it builds it.
       - if: ${{ !inputs.test }}
         run: cargo test --locked --no-default-features --profile ci
+        env:
+          # rustc's own warnings fail here, so that this doesn't hang on clippy.
+          CARGO_BUILD_WARNINGS: deny
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
