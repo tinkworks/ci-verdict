@@ -228,6 +228,22 @@ fn source_line(block: &[&String], line: u32) -> Option<String> {
     })
 }
 
+/// Whether the line of source that rustc showed (`shown`, squeezed) is `file`, a line of the file (squeezed). For an error over
+/// several lines rustc draws its marks in front of the source: `/` where a span starts and `|` where it goes on, one for each
+/// span that is open. A line can start with one of those itself, so it is the same as is, or after any number of marks.
+pub(crate) fn same_line(shown: &str, file: &str) -> bool {
+    let mut shown = shown;
+    loop {
+        if shown == file {
+            return true;
+        }
+        match shown.strip_prefix(['/', '|']) {
+            Some(rest) if rest.is_empty() || rest.starts_with(' ') => shown = rest.trim_start(),
+            _ => return false,
+        }
+    }
+}
+
 /// The text with every run of whitespace as one space.
 pub(crate) fn squeeze(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -451,7 +467,7 @@ pub(crate) fn section(errors: &Errors, commits: &[Commit], base: &str, logged_at
             if !different.is_empty() {
                 let _ = writeln!(
                     out,
-                    "  - not the same merge: the error is at a line from {} and quotes a name that {} also defines",
+                    "  - not the same merge: the error is at a line from {} and quotes a name that a line changed by {} may define",
                     merge(line, commits),
                     different.join(", ")
                 );
@@ -703,7 +719,9 @@ mod tests {
         assert!(out.contains("that line was last changed by `bbbbbbb`"), "{out}");
         assert!(out.contains("`aaaaaaa` adds a line that may define it, as a variant or a field"), "{out}");
         assert!(
-            out.contains("not the same merge: the error is at a line from `bbbbbbb` and quotes a name that `aaaaaaa` also defines"),
+            out.contains(
+                "not the same merge: the error is at a line from `bbbbbbb` and quotes a name that a line changed by `aaaaaaa` may define"
+            ),
             "{out}"
         );
         let out = section_of(vec![blame(Origin::Merge(B.into()), Some(vec![added(B, Kind::Item)]))]);
@@ -773,7 +791,7 @@ mod tests {
     fn a_name_match_is_only_ever_a_may() {
         let out = section_of(vec![blame(Origin::Merge(B.into()), Some(vec![added(A, Kind::Item)]))]);
         assert!(out.contains("`aaaaaaa` adds a line that may define it"), "{out}");
-        assert!(out.contains("and quotes a name that `aaaaaaa` also defines"), "{out}");
+        assert!(out.contains("and quotes a name that a line changed by `aaaaaaa` may define"), "{out}");
         assert!(!out.contains("names an item") && !out.contains("adds a definition of"), "{out}");
     }
 
@@ -787,6 +805,25 @@ mod tests {
         let (errors, _) = diagnostics(&ERRORS[..at + 60]);
         assert_eq!(errors.last().and_then(|d| d.source.clone()), None);
         assert_eq!(squeeze("\t a   b "), "a b");
+    }
+
+    /// Real rustc output for errors over several lines, and the file it is from.
+    #[test]
+    fn a_source_line_with_rustcs_marks_is_the_line_of_the_file() {
+        let file: Vec<String> = include_str!("../tests/fixtures/rustc-multiline.rs.txt").lines().map(squeeze).collect();
+        let (errors, _) = diagnostics(include_str!("../tests/fixtures/rustc-multiline.plain.txt"));
+        assert_eq!(errors.len(), 5);
+        for d in &errors {
+            let Place::Found { line, .. } = d.place else { panic!("{d:?}") };
+            let shown = d.source.as_deref().expect("the log shows the line");
+            assert!(same_line(shown, &file[line as usize - 1]), "{line}: {shown:?}");
+            // Another line of the file isn't it.
+            assert!(!same_line(shown, &file[line as usize]), "{line}: {shown:?}");
+        }
+        // The lines that start with a mark of their own, shown with and without one of rustc's.
+        assert_eq!(errors[3].source.as_deref(), Some("| \"two\";"));
+        assert_eq!(errors[4].source.as_deref(), Some("/ \"two\";"));
+        assert!(same_line("| | \"two\";", "| \"two\";") && same_line("/ | | x", "x") && !same_line("/// x", "x") && !same_line("|x", "x"));
     }
 
     #[test]

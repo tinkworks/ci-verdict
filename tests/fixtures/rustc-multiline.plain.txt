@@ -1,0 +1,97 @@
+error[E0308]: `match` arms have incompatible types
+ --> src/lib.rs:4:14
+  |
+2 |       let x: u32 = match s {
+  |  __________________-
+3 | |         0 => 1,
+  | |              - this is found to be of type `u32`
+4 | |         _ => "two",
+  | |              ^^^^^ expected `u32`, found `&str`
+5 | |     };
+  | |_____- `match` arms have incompatible types
+
+error[E0308]: `if` and `else` have incompatible types
+  --> src/lib.rs:15:17
+   |
+12 | /             if s > 1 {
+13 | |                 1u8
+   | |                 --- expected because of this
+14 | |             } else {
+15 | |                 2u32
+   | |                 ^^^^ expected `u8`, found `u32`
+16 | |             }
+   | |_____________- `if` and `else` have incompatible types
+   |
+help: change the type of the numeric literal from `u32` to `u8`
+   |
+15 -                 2u32
+15 +                 2u8
+   |
+
+error[E0308]: `match` arms have incompatible types
+  --> src/lib.rs:30:13
+   |
+24 |       let _ = match s {
+   |  _____________-
+25 | |         0 => {
+26 | |             let a = 1u8;
+27 | |             a
+   | |             - this is found to be of type `u8`
+...  |
+30 | |             "x"
+   | |             ^^^ expected `u8`, found `&str`
+31 | |         }
+32 | |     };
+   | |_____- `match` arms have incompatible types
+
+error[E0277]: no implementation for `u32 | &str`
+  --> src/lib.rs:37:9
+   |
+36 |     let z: u32 = s
+   |                  -
+37 |         | "two";
+   |         ^ -----
+   |         |
+   |         no implementation for `u32 | &str`
+   |
+   = help: the trait `BitOr<&str>` is not implemented for `u32`
+help: the following other types implement trait `BitOr<Rhs>`
+  --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/bit.rs:278:8
+   |
+   = note: `u32` implements `BitOr`
+  ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/bit.rs:291:0
+   |
+   = note: in this macro invocation
+  --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/internal_macros.rs:22:8
+   |
+   = note: `&u32` implements `BitOr<u32>`
+  ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/internal_macros.rs:33:8
+   |
+   = note: `u32` implements `BitOr<&u32>`
+  ::: /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/internal_macros.rs:44:8
+   |
+   = note: `&u32` implements `BitOr`
+   = note: this error originates in the macro `bitor_impl` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: cannot divide `u32` by `&str`
+  --> src/lib.rs:43:9
+   |
+42 |     let z: u32 = s
+   |                  -
+43 |         / "two";
+   |         ^ -----
+   |         |
+   |         no implementation for `u32 / &str`
+   |
+   = help: the trait `Div<&str>` is not implemented for `u32`
+   = help: the following other types implement trait `Div<Rhs>`:
+             `&u32` implements `Div<u32>`
+             `&u32` implements `Div`
+             `u32` implements `Div<&u32>`
+             `u32` implements `Div<NonZero<u32>>`
+             `u32` implements `Div`
+
+error: aborting due to 5 previous errors
+
+Some errors have detailed explanations: E0277, E0308.
+For more information about an error, try `rustc --explain E0277`.

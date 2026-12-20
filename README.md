@@ -245,7 +245,8 @@ two ways name different ones.
   `target`, `..`) or not in that commit is "can't tell". So is a log that stops before the place, a place without its column,
   and a repository with `blame.ignoreRevsFile` set. An error that originates in a macro is named as such: its cause may be
   where the macro is defined. The report states a merge only if the source line that rustc shows under the place is the
-  line `git blame` reads at that place; a log that doesn't show it, or from a job in a subfolder or another commit, whose
+  line `git blame` reads at that place (after rustc's `/` and `|` marks in front of a source line of an error over several
+  lines); a log that doesn't show it, or from a job in a subfolder or another commit, whose
   line differs, is "can't tell".
 - The names: the last segment of each path in backticks in the error and under it (`Shape::Circle(_)` gives `Circle`, up to
   eight names) is looked for in the Rust files the merges changed. The match is by that last segment alone, so another
@@ -255,7 +256,7 @@ two ways name different ones.
   changed a line of is said so; a definition whose own line didn't change can't be seen.
 
 With `--prs`, a pull request whose run passed before such a merge landed says "may have changed a definition of ...". Only
-file paths, line numbers, error codes and names made of letters, digits and `_` from the log are printed. The title of a merge is written as plain text, with its punctuation escaped, so it forms no link, image or mention.
+file paths, line numbers, error codes and names made of letters, digits and `_` from the log are printed. The title of a merge is written in a code span, which GitHub doesn't parse, so it forms no link, image, mention, issue reference or e-mail link; backslashes would not prevent those, as GitHub links what is left after taking them out.
 
 A pull request can be green and still break main. To see how, add what GitHub knows about the pull requests:
 

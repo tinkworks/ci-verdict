@@ -2166,7 +2166,9 @@ fn blamed(dir: &Path, base: &str, at: &str, path: &str, line: u32, source: Optio
     match sha {
         None => compile::Origin::Unknown("git blame said something unexpected"),
         Some(_) if source.is_none() => compile::Origin::Unknown(compile::NO_SOURCE),
-        Some(_) if source != blamed_line.as_deref() => compile::Origin::Unknown(compile::OTHER_SOURCE),
+        Some(_) if !source.zip(blamed_line.as_deref()).is_some_and(|(shown, file)| compile::same_line(shown, file)) => {
+            compile::Origin::Unknown(compile::OTHER_SOURCE)
+        }
         Some(_) if header.contains(&"boundary") => compile::Origin::Unchanged,
         Some(sha) => compile::Origin::Merge(sha.to_ascii_lowercase()),
     }

@@ -392,22 +392,24 @@ pub(crate) fn moves_by<'a>(log: &'a str, names: &HashSet<String>, find: impl Fn(
     moves
 }
 
-/// `text` as plain text in Markdown: control characters and what isn't ASCII letters or digits, spaces or punctuation are
-/// written out, and every ASCII punctuation mark has a backslash, so that no link, image, mention, issue reference, code span
-/// or workflow command is formed. For text from strangers, such as the title of a commit.
+/// `text` as a code span of Markdown, for text from strangers, such as the title of a commit. A code span is not parsed, so it
+/// forms no link, image, mention, issue reference, autolink or e-mail link, which backslashes don't prevent: GitHub links what is
+/// left after they are taken out. The span is closed by a run of backticks as long as its own, and the text has none that long.
+/// Control characters and what isn't ASCII letters or digits, spaces or punctuation are written out, so it is one line.
 pub(crate) fn inert(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_ascii_punctuation() {
-            out.push('\\');
-            out.push(c);
-        } else if c == ' ' || c.is_ascii_alphanumeric() || (!c.is_ascii() && c.is_alphanumeric()) {
-            out.push(c);
+        if c.is_ascii_graphic() || c == ' ' || (!c.is_ascii() && c.is_alphanumeric()) {
+            shown.push(c);
         } else {
-            out.extend(c.escape_default());
+            shown.extend(c.escape_default());
         }
     }
-    out
+    let longest = shown.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    // One space inside each end is dropped by Markdown, and is needed where the text starts or ends with a backtick or a space.
+    let pad = if shown.is_empty() || shown.starts_with(['`', ' ']) || shown.ends_with(['`', ' ']) { " " } else { "" };
+    format!("{fence}{pad}{shown}{pad}{fence}")
 }
 
 /// The same for the names that `find` reads from the text of a line.
@@ -926,7 +928,7 @@ mod tests {
             assert!(out.contains(&format!("- it fails there: `--base {BASE} --head {middle}`\n")), "{n}: {out}");
             assert!(out.contains(&format!("- it passes there: `--base {middle} --head {head}`\n")), "{n}: {out}");
             for c in &all {
-                assert!(out.contains(&format!("- `{}` {}\n", &c.sha[..7], c.subject)), "{n}: {out}");
+                assert!(out.contains(&format!("- `{}` `{}`\n", &c.sha[..7], c.subject)), "{n}: {out}");
             }
             assert!(!out.contains("only merge"), "{n}: {out}");
         }
@@ -1053,9 +1055,19 @@ mod tests {
     }
 
     #[test]
-    fn a_title_from_a_stranger_is_plain_text_and_the_moves_keep_both_signs() {
-        let out = inert("![x](https://e.example) @octocat #12 `c` ::error::x\n\u{202e}é");
-        assert_eq!(out, r"\!\[x\]\(https\:\/\/e\.example\) \@octocat \#12 \`c\` \:\:error\:\:x\n\u{202e}é");
+    fn a_title_from_a_stranger_is_one_code_span_and_the_moves_keep_both_signs() {
+        // Whatever it holds is inside a span that nothing in it can close.
+        for title in ["![x](https://e.example) @octocat #12 a@b.com ::error::x", "`", "a `` b ```` c", "``", " ", "", "x`"] {
+            let out = inert(title);
+            let fence: String = out.chars().take_while(|c| *c == '`').collect();
+            assert!(!fence.is_empty() && out.ends_with(&fence), "{out}");
+            let pad = out.len() - 2 * fence.len() - title.len();
+            assert!(pad <= 2 && out[fence.len()..].starts_with(&" ".repeat(pad / 2)), "{out}");
+            let inside = &out[fence.len() + pad / 2..out.len() - fence.len() - pad / 2];
+            assert_eq!(inside, title, "nothing is changed that a code span shows as it is");
+            assert!(inside.split(|c| c != '`').all(|run| run.len() < fence.len()), "{out}");
+        }
+        assert_eq!(inert("a\n\u{202e}é\u{1f600}"), "`a\\n\\u{202e}é\\u{1f600}`");
         let log = "commit aa\n-    pub fn old() {}\n+    pub fn old(x: u8) {}\ncommit bb\n+    pub fn old() {}\n";
         let names: HashSet<String> = ["old".to_owned()].into();
         let moves = moves_by(log, &names, defined);

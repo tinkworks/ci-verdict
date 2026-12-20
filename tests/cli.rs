@@ -381,7 +381,7 @@ fn main_names_the_merges_and_the_command_that_reruns_each_failed_test() {
     let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
     for (i, id) in ids.iter().enumerate().skip(1) {
-        assert!(out.contains(&format!("`{}` c{}", &id[..7], i + 1)), "{out}");
+        assert!(out.contains(&format!("`{}` `c{}`", &id[..7], i + 1)), "{out}");
     }
     assert!(!out.contains(&format!("`{}`", &ids[0][..7])), "the base is not in the range: {out}");
     let sha = &ids[2];
@@ -432,10 +432,10 @@ fn main_says_how_old_main_was_when_each_pull_request_passed() {
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
     let s = |i: usize| &ids[i - 1][..7];
     let want = format!(
-        "- `{}` c5\n  - on pull request 5, `rust` passed on a main at least 2 merges older, without `{}`, `{}`\n\
-         - `{}` c4\n  - on pull request 4, `rust` passed on the main just before this merge, or an older one\n\
-         - `{}` c3\n  - on pull request 3, `rust` didn't pass (skipped)\n\
-         - `{}` c2\n  - not the merge of a pull request in the list\n",
+        "- `{}` `c5`\n  - on pull request 5, `rust` passed on a main at least 2 merges older, without `{}`, `{}`\n\
+         - `{}` `c4`\n  - on pull request 4, `rust` passed on the main just before this merge, or an older one\n\
+         - `{}` `c3`\n  - on pull request 3, `rust` didn't pass (skipped)\n\
+         - `{}` `c2`\n  - not the merge of a pull request in the list\n",
         s(5),
         s(4),
         s(3),
@@ -487,10 +487,10 @@ fn main_names_the_merge_that_added_the_failed_test() {
     let s = |sha: &str| sha[..7].to_owned();
     let (_, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log"]);
     assert!(
-        out.contains(&format!("- `{}` c6\n  - adds `fn {name}`, the name of a failed test\n- `{}` c5\n", s(&c6), s(&ids[4]))),
+        out.contains(&format!("- `{}` `c6`\n  - adds `fn {name}`, the name of a failed test\n- `{}` `c5`\n", s(&c6), s(&ids[4]))),
         "{out}{err}"
     );
-    assert!(out.contains(&format!("- `{}` c7\n- `{}`", s(&c7), s(&c6))), "a test that only moved isn't new: {out}");
+    assert!(out.contains(&format!("- `{}` `c7`\n- `{}`", s(&c7), s(&c6))), "a test that only moved isn't new: {out}");
 
     let (_, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--log", "rust=rust.log", "--prs", "prs.json"]);
     let before = format!(", before `{}` added `fn {name}`\n", s(&c6));
@@ -568,19 +568,21 @@ fn main_names_the_merges_behind_a_compile_error() {
     assert!(out.contains(&format!("  - it quotes `Arc`: `{a}` adds a line that may define it, as a variant or a field\n")), "{out}");
     assert!(out.contains("  - no merge in the range adds, removes or changes a line that may define `Shape`\n"), "{out}");
     assert!(
-        out.contains(&format!("  - not the same merge: the error is at a line from `{b}` and quotes a name that `{a}` also defines\n")),
+        out.contains(&format!(
+            "  - not the same merge: the error is at a line from `{b}` and quotes a name that a line changed by `{a}` may define\n"
+        )),
         "two merges that each build alone: {out}"
     );
     assert!(out.contains(&format!("Lines are read as lines of `{}`", &ids[4][..7])), "{out}");
     // Each merge says what it did, and the others say nothing.
-    assert!(out.contains(&format!("- `{b}` area\n  - last changed `app/src/lib.rs:4`, where `error[E0004]` is\n")), "{out}");
+    assert!(out.contains(&format!("- `{b}` `area`\n  - last changed `app/src/lib.rs:4`, where `error[E0004]` is\n")), "{out}");
     assert!(
         out.contains(&format!(
-            "- `{a}` add shapes\n  - adds a line that may define the variant or field `Circle`, a name `error[E0004]` quotes\n"
+            "- `{a}` `add shapes`\n  - adds a line that may define the variant or field `Circle`, a name `error[E0004]` quotes\n"
         )),
         "{out}"
     );
-    assert!(out.contains(&format!("- `{}` notes\n- `{a}`", &ids[2][..7])) && out.contains(&format!("more notes\n- `{b}`")), "{out}");
+    assert!(out.contains(&format!("- `{}` `notes`\n- `{a}`", &ids[2][..7])) && out.contains(&format!("`more notes`\n- `{b}`")), "{out}");
     // The next round reads the same lines of the same commit.
     assert!(out.contains(&format!("`--base {} --head {} --logged-at {}`", ids[0], ids[2], ids[4])), "{out}");
 
@@ -686,7 +688,7 @@ fn main_reads_the_merges_whatever_git_is_set_to_show() {
     std::fs::write(root.join("rust.log"), RED_LOG).expect("write");
     let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[3], "--head", &signed, "--log", "rust=rust.log"]);
     assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
-    assert!(out.contains(&format!("`{}` c5", &signed[..7])) && out.contains(&format!(" -f ref={signed} ")), "{out}");
+    assert!(out.contains(&format!("`{}` `c5`", &signed[..7])) && out.contains(&format!(" -f ref={signed} ")), "{out}");
 }
 
 #[test]
@@ -3131,7 +3133,7 @@ fn main_says_may_for_a_name_that_another_type_defines() {
     let (a, b) = (&ids[1][..7], &ids[2][..7]);
     assert!(out.contains(&format!("  - that line was last changed by `{b}`\n")), "{out}");
     assert!(out.contains(&format!("  - it quotes `create`: `{a}` adds a line that may define it\n")), "{out}");
-    assert!(out.contains(&format!("quotes a name that `{a}` also defines")), "{out}");
+    assert!(out.contains(&format!("quotes a name that a line changed by `{a}` may define")), "{out}");
     assert!(!out.contains("names an item") && !out.contains("adds a definition"), "{out}");
 }
 
@@ -3150,7 +3152,10 @@ fn main_names_a_merge_that_removes_one_definition_and_adds_another() {
     let a = &ids[1][..7];
     assert!(out.contains(&format!("  - it quotes `old`: `{a}` changes a line that may define it\n")), "{out}");
     assert!(!out.contains("adds, removes or changes a line that may define `old`"), "{out}");
-    assert!(out.contains(&format!("- `{a}` move old\n  - changes a line that may define `old`, a name `error[E0599]` quotes\n")), "{out}");
+    assert!(
+        out.contains(&format!("- `{a}` `move old`\n  - changes a line that may define `old`, a name `error[E0599]` quotes\n")),
+        "{out}"
+    );
 }
 
 #[test]
@@ -3180,18 +3185,36 @@ fn main_does_not_blame_a_line_the_log_does_not_show_in_the_file() {
 }
 
 #[test]
-fn main_writes_the_title_of_a_merge_as_plain_text() {
+fn main_writes_the_title_of_a_merge_in_a_code_span() {
     let steps: [(&str, &[(&str, &str)]); 3] = [
         ("base", &[("a", "1\n")]),
-        ("![x](https://evil.example/p.png) @octocat #12 `code`", &[("a", "2\n")]),
+        ("![x](https://evil.example/p.png) @octocat #12 a@b.com `code`", &[("a", "2\n")]),
         ("[l](https://e.example) ::error::boom", &[("a", "3\n")]),
     ];
     let (root, ids) = files_history("main_title", &steps);
     std::fs::write(root.join("rust.log"), RED_LOG).expect("write");
+    // A mention, an issue number, an address and a link are only made out of text outside code. GitHub renders a span as is.
     let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
-    assert!(out.contains(r"- `") && out.contains(r"\!\[x\]\(https\:\/\/evil\.example\/p\.png\) \@octocat \#12 \`code\`"), "{out}");
-    assert!(!out.contains("![x]") && !out.contains("](") && !out.contains(" @octocat") && !out.contains(" ::error"), "{out}");
-    // One merge: the same line.
+    let first = format!("- `{}` `` ![x](https://evil.example/p.png) @octocat #12 a@b.com `code` ``\n", &ids[1][..7]);
+    assert!(out.contains(&first), "{out}");
+    let outside: String = out.lines().filter(|l| l.contains("octocat")).collect();
+    assert_eq!(outside, first.trim_end(), "no other line has it");
+    // One merge: the same.
     let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[1], "--log", "rust=rust.log"]);
-    assert!(out.contains(r"\[l\]\(https\:\/\/e\.example\) \:\:error\:\:boom is the only merge"), "{out}");
+    assert!(out.contains("`[l](https://e.example) ::error::boom` is the only merge"), "{out}");
+}
+
+#[test]
+fn main_reads_the_line_of_an_error_over_several_lines() {
+    // rustc draws `| ` or `/ ` in front of the source of every line of such an error; the file is the one it read.
+    let file = include_str!("fixtures/rustc-multiline.rs.txt");
+    let steps: [(&str, &[(&str, &str)]); 3] =
+        [("base", &[("src/lib.rs", "x\n")]), ("add file", &[("src/lib.rs", file)]), ("notes", &[("NOTES", "n\n")])];
+    let (root, ids) = files_history("main_multiline", &steps);
+    std::fs::write(root.join("rust.log"), include_str!("fixtures/rustc-multiline.plain.txt")).expect("write");
+    let (code, out, err) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--log", "rust=rust.log"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    let by = format!("  - that line was last changed by `{}`\n", &ids[1][..7]);
+    assert_eq!(out.matches(&by).count(), 5, "all five errors, even where the place is under a mark: {out}");
+    assert!(!out.contains("not that line of the file"), "{out}");
 }
