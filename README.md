@@ -414,11 +414,21 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 
 ## Limits
 
-- A plan takes at most 10 million steps, and past that everything runs. Each byte of a changed path takes one for each place in the
-  patterns that the path can still be at, which is a few, unless a pattern is made to be slow.
+- A command may take 10 million steps, and 4096 more for each byte of the paths it looks at, at most 256 million. They are
+  for the whole command: the plan, the strict check and every path of `--each` share them. Past them everything runs, the rest
+  of `--each` too, and a strict config is exit 2, as it can't tell whether every file has a rule. Each byte of a path takes
+  one for each place in the patterns that the path can still be at: a few, or about 3,400 for 1,000 patterns that each
+  start with `**/`, unless a pattern is made to be slow. On an Apple M3 Max (2026-12-21, release build), 256 million
+  steps take 0.75 s, and mek's and tot's configs plan 100,000 made-up paths of 37 bytes in 0.2 and 0.3 s:
+  `ci-verdict plan --paths <list> --config <config> --check rust`.
 - A config can have 1000 checks, patterns and crates, and 64 kB of them.
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
-- Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`.
+- Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`. `--base` is where `--head` left it, their merge
+  base, as `git diff base...head` reads it, so a branch behind `origin/main` isn't charged for what main changed since. With no
+  commit in common everything runs. A shallow clone, or two merge bases, compares the two commits instead, as before
+  this change: a file both sides changed the same way then counts as unchanged, since it is the same at `--base` and
+  `--head`. A config that differs between them runs everything. Workflow changes aren't scoped to a
+  job's blocks when `--head` is behind.
 - `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
   nothing in a field it judges — is exit 2, never a pass.
 

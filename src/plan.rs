@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::globs::Globs;
+use crate::globs::{Globs, Search};
 
 /// What a config says, before it is checked. [`Config::new`] takes it.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -145,8 +145,13 @@ impl Settings {
 const MAX_CONFIG: usize = 64 * 1024;
 /// Patterns and checks in a config.
 const MAX_ENTRIES: usize = 1000;
-/// What one plan may cost, in steps of [`Search`](crate::globs::Search).
-const MAX_STEPS: usize = 10_000_000;
+/// What a command may spend looking at paths, in steps of [`Search`]: this many, and [`STEPS_PER_BYTE`] for each byte
+/// of the paths, at most [`MAX_STEPS`].
+const BASE_STEPS: usize = 10_000_000;
+/// A config of 1,000 patterns that each start with `**/` takes about 3,400 a byte.
+const STEPS_PER_BYTE: usize = 4096;
+/// Under a second on an Apple M3 Max (2026-12-21).
+const MAX_STEPS: usize = 256_000_000;
 /// How much of a path a reason shows, in characters.
 const MAX_SHOWN: usize = 200;
 
@@ -314,9 +319,18 @@ impl Config {
     }
 
     /// Whether a pattern covers `path`. A check that always runs has none, and none covers a path that takes too many steps.
+    /// For many paths, ask [`Steps::covers`]: each call here has steps of its own.
     pub fn covers(&self, path: &str) -> bool {
-        let matches = self.globs.search(MAX_STEPS).find(path).map(|found| !found.is_empty());
-        matches.is_some_and(|m| m || self.folders.iter().any(|(_, folders)| folders.have(path)))
+        self.steps(std::slice::from_ref(&path)).covers(path).unwrap_or(false)
+    }
+
+    /// The steps for looking at `paths`, for all the plans and [`Steps::covers`] of one command together: 10 million, and
+    /// 4096 for each byte of the paths, at most 256 million. Past them every plan runs everything.
+    pub fn steps<P: AsRef<str>>(&self, paths: &[P]) -> Steps<'_> {
+        let mut steps = Steps { config: self, search: self.globs.search(0), granted: 0 };
+        steps.grant(BASE_STEPS);
+        steps.more(paths);
+        steps
     }
 
     /// Which checks the change of these paths needs. They are from the top of the repository, with `/`, and both names of a
@@ -329,7 +343,7 @@ impl Config {
     /// Paths alone can't tell whether a changed file contains a check's `contains` substrings, so such a check
     /// runs here: [`Config::plan_with_contents`] is the one that can leave it out.
     pub fn plan(&self, changed: &[String]) -> Plan {
-        self.plan_with_contents(changed, &|_| None)
+        self.steps(changed).plan(changed)
     }
 
     /// [`Config::plan`], with the contents of the changed files: `read` gives a changed path's text, or
@@ -341,7 +355,7 @@ impl Config {
     /// knows, it runs whenever one of its `paths` changed or a `crates/…/src/…` or `apps/…/src/…` file
     /// changed, since either could need it.
     pub fn plan_with_contents(&self, changed: &[String], read: &dyn Fn(&str) -> Option<String>) -> Plan {
-        self.plan_inner(changed, read, None)
+        self.steps(changed).plan_with_contents(changed, read)
     }
 
     /// [`Config::plan_with_contents`], with the crates that have Kani harnesses, in the order to run them
@@ -354,7 +368,7 @@ impl Config {
         read: &dyn Fn(&str) -> Option<String>,
         harness_crates: &[String],
     ) -> Plan {
-        self.plan_inner(changed, read, Some(harness_crates))
+        self.steps(changed).plan_with_contents_and_kani(changed, read, harness_crates)
     }
 
     /// The crates with Kani harnesses that `changed` needs: every one of `harness_crates` when a path
@@ -363,7 +377,7 @@ impl Config {
     /// A change that takes too long to look at returns every harness crate.
     pub fn kani_crates(&self, changed: &[String], harness_crates: &[String]) -> Vec<String> {
         let mut selected: Vec<String> = Vec::new();
-        let mut search = self.globs.search(MAX_STEPS);
+        let mut search = self.steps(changed).search;
         for path in changed {
             if let Some(place) = self.kani {
                 match search.find(path) {
@@ -434,11 +448,16 @@ impl Config {
         }
     }
 
-    fn plan_inner(&self, changed: &[String], read: &dyn Fn(&str) -> Option<String>, harness: Option<&[String]>) -> Plan {
+    fn plan_inner(
+        &self,
+        search: &mut Search<'_>,
+        changed: &[String],
+        read: &dyn Fn(&str) -> Option<String>,
+        harness: Option<&[String]>,
+    ) -> Plan {
         if changed.is_empty() {
             return self.all("no changed files found, so everything runs");
         }
-        let mut search = self.globs.search(MAX_STEPS);
         let mut unknown = None;
         // The first path that needs each check.
         let mut first = vec![None; self.checks.len()];
@@ -520,6 +539,63 @@ impl Config {
             checks.insert(name.clone(), Check { run, why });
         }
         Plan { checks }
+    }
+}
+
+/// The steps that one command may spend looking at paths, from [`Config::steps`]. They are for all its plans and
+/// [`Steps::covers`] together, so neither a config nor many paths can make each path cost the whole budget again; once
+/// they ran out, every plan runs everything.
+pub struct Steps<'a> {
+    config: &'a Config,
+    search: Search<'a>,
+    granted: usize,
+}
+
+impl std::fmt::Debug for Steps<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Steps").field("granted", &self.granted).finish_non_exhaustive()
+    }
+}
+
+impl Steps<'_> {
+    /// Steps for more paths than those [`Config::steps`] was given, such as every file of the repository, within the
+    /// same limit.
+    pub fn more<P: AsRef<str>>(&mut self, paths: &[P]) {
+        for path in paths {
+            self.grant(path.as_ref().len().saturating_add(1).saturating_mul(STEPS_PER_BYTE));
+        }
+    }
+
+    fn grant(&mut self, steps: usize) {
+        let steps = steps.min(MAX_STEPS.saturating_sub(self.granted));
+        self.granted = self.granted.saturating_add(steps);
+        self.search.grant(steps);
+    }
+
+    /// [`Config::covers`], or `None` once the steps ran out.
+    pub fn covers(&mut self, path: &str) -> Option<bool> {
+        let found = !self.search.find(path)?.is_empty();
+        Some(found || self.config.folders.iter().any(|(_, folders)| folders.have(path)))
+    }
+
+    /// [`Config::plan`].
+    pub fn plan(&mut self, changed: &[String]) -> Plan {
+        self.plan_with_contents(changed, &|_| None)
+    }
+
+    /// [`Config::plan_with_contents`].
+    pub fn plan_with_contents(&mut self, changed: &[String], read: &dyn Fn(&str) -> Option<String>) -> Plan {
+        self.config.plan_inner(&mut self.search, changed, read, None)
+    }
+
+    /// [`Config::plan_with_contents_and_kani`].
+    pub fn plan_with_contents_and_kani(
+        &mut self,
+        changed: &[String],
+        read: &dyn Fn(&str) -> Option<String>,
+        harness_crates: &[String],
+    ) -> Plan {
+        self.config.plan_inner(&mut self.search, changed, read, Some(harness_crates))
     }
 }
 

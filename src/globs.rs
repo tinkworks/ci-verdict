@@ -28,7 +28,7 @@ impl Globs {
     /// `steps` are for all paths together.
     pub(crate) fn search(&self, steps: usize) -> Search<'_> {
         let (places, next, found) = Default::default();
-        Search { nfa: &self.0, steps, seen: vec![0; self.0.states().len()], round: 0, places, next, found }
+        Search { nfa: &self.0, steps, out: false, seen: vec![0; self.0.states().len()], round: 0, places, next, found }
     }
 }
 
@@ -36,6 +36,8 @@ pub(crate) struct Search<'a> {
     nfa: &'a NFA,
     /// How many are left.
     steps: usize,
+    /// Whether they ran out.
+    out: bool,
     /// The last round that came to each state.
     seen: Vec<u32>,
     round: u32,
@@ -46,9 +48,23 @@ pub(crate) struct Search<'a> {
 }
 
 impl Search<'_> {
+    /// `steps` more, for more paths. Once they ran out they stay out: a path they ended is not looked at again.
+    pub(crate) fn grant(&mut self, steps: usize) {
+        if !self.out {
+            self.steps = self.steps.saturating_add(steps);
+        }
+    }
+
     /// The numbers of the patterns that match all of `path`. Nothing if the steps ran out, now or before.
     pub(crate) fn find(&mut self, path: &str) -> Option<&[usize]> {
-        let path = path.as_bytes();
+        if self.out || self.walk(path.as_bytes()).is_none() {
+            self.out = true;
+            return None;
+        }
+        Some(&self.found)
+    }
+
+    fn walk(&mut self, path: &[u8]) -> Option<()> {
         self.found.clear();
         self.places.clear();
         self.places.push(self.nfa.start_anchored());
@@ -73,7 +89,7 @@ impl Search<'_> {
                 break;
             }
         }
-        Some(&self.found)
+        Some(())
     }
 
     /// Replaces the places by those that can be reached from them without a byte, each once.
@@ -172,7 +188,15 @@ mod tests {
         let mut search = globs.search(1000);
         let paths = (0..1000).take_while(|_| search.find("aaaaaaaa").is_some()).count();
         assert!((5..100).contains(&paths), "{paths}");
-        assert!(search.find("b").is_none() || search.find("aaaaaaaa").is_none());
+        assert!(search.find("b").is_none() && search.find("").is_none());
+        // Steps that ran out stay out, whatever is granted after.
+        let mut search = globs.search(1);
+        assert!(search.find("aaaaaaaa").is_none());
+        search.grant(1_000_000);
+        assert!(search.find("b").is_none());
+        let mut search = globs.search(1);
+        search.grant(1_000_000);
+        assert!(search.find("aaaaaaaa").is_some());
     }
 
     /// Each range of a class is compared with the byte.
