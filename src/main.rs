@@ -1,5 +1,6 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
+mod blobs;
 mod compile;
 mod crates;
 mod explain;
@@ -10,7 +11,8 @@ mod prs;
 mod red;
 mod workflows;
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -275,8 +277,8 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let plan = if all {
                 config.all("--all was given")
             } else {
-                // A `kani` check is judged against the harnesses in the checkout; without one nothing is scanned.
-                let harness = if config.has_kani() { Some(kani::harness_crates(&kani_top()?)?) } else { None };
+                // A `kani` check is judged against the harnesses at --head; without one nothing is scanned.
+                let harness = if config.has_kani() { Some(harness_crates_at(head.as_deref())?) } else { None };
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
@@ -306,8 +308,12 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 let only_scoped_out = |paths: &[String]| {
                     format!("only {} changed, outside job {}'s block and the blocks it needs: not its input", paths.join(", "), scoped_job)
                 };
+                // Two commits are judged by the files of the newer one, a list by the work tree.
+                let read: Reader<'_> = match &change {
+                    Change::Commits(base, head) => Box::new(commit_reader(base, head)),
+                    Change::Listed(_) => Box::new(file_reader(work_tree().ok().flatten())),
+                };
                 // A change that narrows the config must not be judged by the narrowed one.
-                let read = file_reader(work_tree().ok().flatten());
                 let plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
                     None => match &harness {
@@ -1571,11 +1577,8 @@ impl Crates<'_> {
     fn read(config: &Path, head: Option<&str>) -> anyhow::Result<crates::Graph> {
         let top = work_tree()?.context("`crates` needs a work tree")?;
         if let Some(head) = head {
-            let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
-            let (asked, here) = (tree(head)?, tree("HEAD")?);
-            ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
             ensure!(
-                asked.stdout == here.stdout,
+                is_checkout(head)?,
                 "`crates` reads the manifests of the checkout, and that isn't --head {}. Leave --head out to judge the checkout",
                 escaped(head)
             );
@@ -1743,23 +1746,24 @@ fn kani_cmd(
     let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
     let config = Config::with_crates(settings, find).with_context(|| format!("{}", config.display()))?;
     // The work tree is needed whatever the event; the scan of harness crates only when the event can run one.
-    let top = kani_top()?;
+    kani_top()?;
+    let at = head.as_deref();
     let selected = if all {
-        kani::harness_crates(&top)?
+        harness_crates_at(at)?
     } else if let Some(list) = &paths {
-        let harness = kani::harness_crates(&top)?;
+        let harness = harness_crates_at(at)?;
         config.kani_crates(&listed(list)?, &harness)
     } else {
         let event = flag_or_env(event, "EVENT").unwrap_or_default();
         if event == "pull_request" || event == "merge_group" {
             Vec::new()
         } else if event.ends_with("_dispatch") {
-            kani::harness_crates(&top)?
+            harness_crates_at(at)?
         } else if event == "push" {
             let Some(base) = &base else {
                 anyhow::bail!("give --base, --paths or --all");
             };
-            let harness = kani::harness_crates(&top)?;
+            let harness = harness_crates_at(at)?;
             config.kani_crates(&changed(base, head.as_deref().unwrap_or("HEAD"), &[])?, &harness)
         } else {
             Vec::new()
@@ -1774,6 +1778,31 @@ fn kani_cmd(
 /// The top of the work tree, where the harness crates live.
 fn kani_top() -> anyhow::Result<PathBuf> {
     work_tree().ok().flatten().context("`kani` needs a work tree")
+}
+
+/// The crates with Kani harnesses at `head`: in the checkout when `head` is none or has the checkout's tree, else in the
+/// tree of `head`, read from git, as `contains` reads it.
+fn harness_crates_at(head: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let top = kani_top()?;
+    match head {
+        Some(head) if !is_checkout(head)? => {
+            let out = git_in(&top, &["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", head, "--", "crates", "apps"])?;
+            ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
+            let entries = blobs::parse_ls_tree(&out.stdout)?;
+            let mut blobs = blobs::Blobs::start(&top)?;
+            // A file that isn't UTF-8 holds no harness, as in the checkout.
+            kani::harness_crates_in_tree(&entries, |oid| Ok(blobs.read(oid, None)?.and_then(|bytes| String::from_utf8(bytes).ok())))
+        }
+        _ => kani::harness_crates(&top),
+    }
+}
+
+/// Whether `rev` has the tree of the checkout's commit.
+fn is_checkout(rev: &str) -> anyhow::Result<bool> {
+    let tree = |commit: &str| git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{tree}}")]);
+    let (asked, here) = (tree(rev)?, tree("HEAD")?);
+    ensure!(asked.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&asked.stderr).trim());
+    Ok(here.status.success() && asked.stdout == here.stdout)
 }
 
 /// Whether GitHub takes `name` as the name of a step's output.
@@ -1909,6 +1938,52 @@ fn git_show(rev: &str, path: &str) -> Option<String> {
         return None;
     }
     String::from_utf8(out.stdout).ok()
+}
+
+/// The text of a changed file, for a check's `contains` substrings.
+type Reader<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
+
+/// The changed files at `head` by name, for [`commit_reader`]: `None` for a name that two files have once it is made
+/// UTF-8, so neither is read for the other.
+type AtHead = (BTreeMap<String, Option<blobs::Entry>>, blobs::Blobs);
+
+fn at_head(base: &str, head: &str) -> anyhow::Result<AtHead> {
+    let out = Command::new("git")
+        .args(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none"])
+        .args(["--end-of-options", base, head, "--"])
+        .output()
+        .context("start git")?;
+    ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut named: BTreeMap<String, Option<blobs::Entry>> = BTreeMap::new();
+    for entry in blobs::parse_raw_diff(&out.stdout)? {
+        named.entry(entry.path.clone()).and_modify(|twice| *twice = None).or_insert(Some(entry));
+    }
+    Ok((named, blobs::Blobs::start(Path::new("."))?))
+}
+
+/// Reads a changed file as it is at `head`, from git's object store, for a check's `contains` substrings: at most 1 MiB,
+/// a larger, unreadable or non-UTF-8 file is `None`, and so is a link, a submodule, and all of them when git can't say.
+/// A file deleted at `head` is `Some("")`. Its object is found from the diff, so a name that isn't UTF-8 is read too.
+fn commit_reader<'a>(base: &'a str, head: &'a str) -> impl Fn(&str) -> Option<String> + 'a {
+    // Asked for once, on the first file read; `None` inside once git has failed.
+    let state: RefCell<Option<Option<AtHead>>> = RefCell::new(None);
+    move |path: &str| {
+        let mut state = state.borrow_mut();
+        let (named, blobs) = state.get_or_insert_with(|| at_head(base, head).ok()).as_mut()?;
+        let entry = named.get(path)?.as_ref()?;
+        if entry.mode == "000000" {
+            return Some(String::new());
+        }
+        if !entry.is_file() {
+            return None;
+        }
+        let Ok(bytes) = blobs.read(&entry.oid, Some(1_048_576)) else {
+            // Its answers can't be trusted after one went wrong.
+            *state = Some(None);
+            return None;
+        };
+        String::from_utf8(bytes?).ok()
+    }
 }
 
 /// Reads a changed file under `root`, for a check's `contains` substrings: at most 1 MiB, a larger or
