@@ -3358,3 +3358,109 @@ fn contains_reads_a_file_whose_name_isnt_utf8() {
     assert_eq!((code, out.as_str()), (Some(0), "loom=true\n"), "{err}");
     assert!(err.contains("src/\u{fffd}.rs contains `cfg(loom)`"), "{err}");
 }
+
+/// A pattern that costs more steps a byte than a byte brings.
+fn slow_pattern() -> String {
+    format!("{{{}}}", (0..6000).map(|i| format!("**/a{i}")).collect::<Vec<_>>().join(","))
+}
+
+/// #86: strict and `--each` spend one budget for the whole command, not one for each path.
+#[test]
+fn strict_and_each_share_one_budget() {
+    let root = repo("one_budget");
+    let paths = (0..100).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect::<Vec<_>>().join("\n");
+    let config = |strict: &str| format!("{strict}full = ['{}']\nnothing = ['**']\n[check.rust]\npaths = ['*.rs']\n", slow_pattern());
+    std::fs::write(root.join("ci-verdict.toml"), config("strict = true\n")).expect("write");
+    let (code, out, err) = plan_paths(&root, &paths, &[], None);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("the config is strict, and the change takes too long to look at"), "{err}");
+    // One path alone is looked at.
+    let (code, out, err) = plan_paths(&root, paths.lines().next().expect("a path"), &["--check", "rust"], None);
+    assert_eq!((code, out.as_str()), (Some(0), "rust=false\n"), "{err}");
+    std::fs::write(root.join("ci-verdict.toml"), config("")).expect("write");
+    let (code, out, err) = plan_paths(&root, &paths, &["--each"], None);
+    assert_eq!((code, out.lines().count()), (Some(0), 100), "{err}");
+    assert!(!out.lines().next().expect("first").contains("too long"), "{out}");
+    assert!(out.lines().last().expect("last").contains("the change takes too long to look at, so everything runs"), "{out}");
+}
+
+/// #87: whether a file that isn't on disk was deleted is asked of git once, not twice for each file.
+#[test]
+fn contains_asks_git_once_about_many_deleted_files() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contains_deleted");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    let config = "nothing = ['docs/**', 'src/**']\n[check.loom]\npaths = ['Cargo.lock']\ncontains = ['cfg(loom)']\n";
+    let mut files: Vec<(String, Option<&str>)> = (0..50).map(|i| (format!("docs/f{i}.md"), Some("x\n"))).collect();
+    files.push(("ci-verdict.toml".into(), Some(config)));
+    files.push(("src/a.rs".into(), Some("#[cfg(loom)]\n")));
+    commit(&root, &files.iter().map(|(p, t)| (p.as_str(), *t)).collect::<Vec<_>>());
+    git(&root, &["rm", "-rq", "docs"]);
+    git(&root, &["commit", "-qm", "gone"]);
+    let deleted = (0..50).map(|i| format!("docs/f{i}.md\n")).collect::<Vec<_>>().concat();
+    let trace = root.join("trace");
+    let run = |stdin: &str| {
+        let _ = std::fs::remove_file(&trace);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        command.args(["plan", "--paths", "-", "--check", "loom"]).current_dir(&root).env_remove("GITHUB_OUTPUT").env("GIT_TRACE", &trace);
+        let pipe = std::process::Stdio::piped;
+        let mut child = command.stdin(pipe()).stdout(pipe()).stderr(pipe()).spawn().expect("run ci-verdict");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes()).expect("write");
+        let out = child.wait_with_output().expect("wait");
+        let traced = std::fs::read_to_string(&trace).unwrap_or_default();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), traced.matches("built-in: git ls-files").count())
+    };
+    assert_eq!(run(&deleted), ("loom=false\n".to_owned(), 2));
+    // Still: a file git tracks that isn't on disk proves nothing, and a file on disk is read.
+    git(&root, &["sparse-checkout", "set", "--no-cone", "/*", "!/src/"]);
+    assert_eq!(run(&format!("{deleted}src/a.rs\n")), ("loom=true\n".to_owned(), 2));
+    git(&root, &["sparse-checkout", "disable"]);
+    assert_eq!(run("src/a.rs\n"), ("loom=true\n".to_owned(), 0));
+}
+
+/// #88: a branch behind `--base` is judged by what it changed since it left, not by what `--base` gained since.
+#[test]
+fn a_branch_behind_its_base_is_judged_from_where_it_left() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("behind");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q", "-b", "main"]);
+    let config = "nothing = ['docs/**']\n[check.rust]\npaths = ['src/**']\n";
+    commit(&root, &[("ci-verdict.toml", Some(config)), ("docs/a.md", Some("a\n")), ("src/a.rs", Some("fn a() {}\n"))]);
+    git(&root, &["checkout", "-qb", "topic"]);
+    commit(&root, &[("docs/b.md", Some("b\n"))]);
+    git(&root, &["checkout", "-q", "main"]);
+    commit(&root, &[("src/m.rs", Some("fn m() {}\n"))]);
+    git(&root, &["checkout", "-q", "topic"]);
+    let plan = |args: &[&str]| {
+        let (code, out, err) = ci_verdict_err(&root, &[&["plan", "--check", "rust"], args].concat());
+        (code, out, err.trim_end().to_owned())
+    };
+    let docs = (Some(0), "rust=false\n".to_owned(), "ci-verdict: rust: no changed file needs it".to_owned());
+    assert_eq!(plan(&["--base", "main"]), docs);
+    // As from the merge base, and a branch that is up to date is judged as before.
+    let fork =
+        String::from_utf8(Command::new("git").args(["merge-base", "main", "topic"]).current_dir(&root).output().expect("git").stdout)
+            .expect("utf-8");
+    assert_eq!(plan(&["--base", fork.trim()]), docs);
+    assert_eq!(plan(&["--base", "topic", "--head", "main"]).2, "ci-verdict: rust: src/m.rs changed");
+    // A change to the config on the base since the fork runs everything.
+    git(&root, &["checkout", "-q", "main"]);
+    commit(&root, &[("ci-verdict.toml", Some("nothing = ['docs/**', 'src/**']\n[check.rust]\npaths = ['src/**']\n"))]);
+    git(&root, &["checkout", "-q", "topic"]);
+    let (code, out, err) = plan(&["--base", "main"]);
+    assert!(code == Some(0) && out == "rust=true\n" && err.contains("differs between --base and --head"), "{err}");
+    // No commit in common: everything runs.
+    git(&root, &["checkout", "-q", "--orphan", "lone"]);
+    commit(&root, &[("docs/c.md", Some("c\n"))]);
+    let (code, out, err) = plan(&["--base", "main"]);
+    assert!(code == Some(0) && out == "rust=true\n" && err.contains("have no commit in common, so everything runs"), "{err}");
+    assert_eq!(plan(&["--base", "no-such-commit"]).0, Some(2));
+    // A shallow clone may not see the merge base, so it compares the two commits, as before.
+    let shallow = root.join("shallow");
+    let url = format!("file://{}", root.display());
+    git(&root, &["clone", "-q", "--depth", "1", "--no-single-branch", "--branch", "topic", &url, shallow.to_str().expect("path")]);
+    let (code, out, err) = ci_verdict_err(&shallow, &["plan", "--check", "rust", "--base", "origin/main"]);
+    assert_eq!((code, out.as_str()), (Some(0), "rust=true\n"), "{err}");
+}

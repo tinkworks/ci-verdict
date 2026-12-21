@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, ensure};
 use clap::{Args, Parser, Subcommand};
 
-use ci_verdict::{Config, Plan, ReplaySettings, Settings};
+use ci_verdict::{Config, Plan, ReplaySettings, Settings, Steps};
 
 #[derive(Parser)]
 #[command(name = "ci-verdict", version, about, after_help = "Exit codes: 0 planned or green, 1 red, 2 can't decide.")]
@@ -34,7 +34,7 @@ struct Cli {
 enum Cmd {
     /// Print the checks a change needs, each with the reason, as one line of JSON.
     Plan {
-        /// The commit the change is compared with.
+        /// The commit the change is compared with: where `--head` left it, their merge base, as `git diff base...head`.
         #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
         base: Option<String>,
         /// Defaults to HEAD.
@@ -282,28 +282,54 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
+                // A branch is compared with where it left `--base`, not with what `--base` gained since.
+                let mut behind = None;
                 let change = match (&paths, &base) {
                     (Some(list), _) => Change::Listed(listed(list)?),
-                    (None, Some(base)) => Change::Commits(base, head.as_deref().unwrap_or("HEAD")),
+                    (None, Some(base)) => {
+                        let head = head.as_deref().unwrap_or("HEAD");
+                        match fork_point(base, head)? {
+                            Fork::Same => Change::Commits(base.clone(), head.to_owned()),
+                            Fork::At(fork) => {
+                                behind = Some(changed(base, head, &[])?);
+                                Change::Commits(fork, head.to_owned())
+                            }
+                            Fork::None => {
+                                let why = format!("{} and {} have no commit in common, so everything runs", escaped(base), escaped(head));
+                                return finish(&config.all(&why), &check);
+                            }
+                        }
+                    }
                     (None, None) => anyhow::bail!("give --base, --paths or --all"),
                 };
                 let changed = change.paths()?;
+                // A change to the config on `--base` since the fork changes how the merge is judged, too.
+                if let Some(p) = behind.iter().flatten().find(|p| is_own(p)) {
+                    let why = format!("{p} differs between --base and --head, and it decides the plan, so everything runs");
+                    return finish(&config.all(&why), &check);
+                }
+                // One budget for the whole command: neither the paths nor the config can make each path cost it again.
+                let mut steps = config.steps(&changed);
                 if config.strict() {
-                    let uncovered = |paths: Vec<String>| paths.into_iter().filter(|p| !config.covers(p) && !is_own(p)).collect::<Vec<_>>();
                     // A change to the config can take the rule of a file that didn't change.
                     if changed.iter().any(is_own) {
-                        all_covered(&uncovered(change.files()?))?;
-                    } else if !uncovered(changed.clone()).is_empty() {
+                        let files = change.files()?;
+                        steps.more(&files);
+                        all_covered(&uncovered(&mut steps, files, &is_own)?)?;
+                    } else if !uncovered(&mut steps, changed.clone(), &is_own)?.is_empty() {
                         // A file that is gone needs no rule, so it only runs everything.
-                        all_covered(&uncovered(change.still_there()?))?;
+                        let there = change.still_there()?;
+                        steps.more(&there);
+                        all_covered(&uncovered(&mut steps, there, &is_own)?)?;
                     }
                 }
                 // A workflow change is an input only of the jobs whose blocks it touches, when this job is
                 // one of that workflow's jobs and doesn't read workflow files itself. The strict checks
-                // above ran on the unscoped list, so scoping can't hide a file without a rule.
+                // above ran on the unscoped list, so scoping can't hide a file without a rule. A branch
+                // behind `--base` isn't scoped: which blocks a job needs may have changed on `--base`.
                 let (scoped, scoped_out, scoped_job) = match &change {
-                    Change::Commits(base, head) => scope_workflow(&changed, base, head, &workflow_readers),
-                    Change::Listed(_) => (changed.clone(), Vec::new(), String::new()),
+                    Change::Commits(base, head) if behind.is_none() => scope_workflow(&changed, base, head, &workflow_readers),
+                    Change::Commits(..) | Change::Listed(_) => (changed.clone(), Vec::new(), String::new()),
                 };
                 let only_scoped_out = |paths: &[String]| {
                     format!("only {} changed, outside job {}'s block and the blocks it needs: not its input", paths.join(", "), scoped_job)
@@ -314,11 +340,11 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     Change::Listed(_) => Box::new(file_reader(work_tree().ok().flatten())),
                 };
                 // A change that narrows the config must not be judged by the narrowed one.
-                let plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
+                let mut plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
                     None => match &harness {
-                        Some(crates) => config.plan_with_contents_and_kani(changed, &read, crates),
-                        None => config.plan_with_contents(changed, &read),
+                        Some(crates) => steps.plan_with_contents_and_kani(changed, &read, crates),
+                        None => steps.plan_with_contents(changed, &read),
                     },
                 };
                 if each {
@@ -337,12 +363,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 }
                 if scoped.is_empty() && !scoped_out.is_empty() { config.only_always(&only_scoped_out(&scoped_out)) } else { plan(&scoped) }
             };
-            if check.is_empty() {
-                println!("{}", serde_json::to_string(&plan)?);
-            } else {
-                print_checks(&plan, &check)?;
-            }
-            Ok(ExitCode::SUCCESS)
+            finish(&plan, &check)
         }
         Cmd::Kani { base, head, paths, all, event, config } => kani_cmd(base, head, paths, all, event, config),
         Cmd::Result { plan, needs } => {
@@ -1590,13 +1611,70 @@ impl Crates<'_> {
     }
 }
 
+/// Prints the plan, as JSON or as the answers for `check`.
+fn finish(plan: &Plan, check: &[String]) -> anyhow::Result<ExitCode> {
+    if check.is_empty() {
+        println!("{}", serde_json::to_string(plan)?);
+    } else {
+        print_checks(plan, check)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The paths of `paths` that no pattern covers and that aren't the config. Past the steps a strict config can't tell.
+fn uncovered(steps: &mut Steps<'_>, paths: Vec<String>, is_own: &dyn Fn(&String) -> bool) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for path in paths {
+        let covered = steps
+            .covers(&path)
+            .context("the config is strict, and the change takes too long to look at to tell whether every file has a rule")?;
+        if !covered && !is_own(&path) {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// Where `head` left `base`.
+enum Fork {
+    /// At `base`, or where it can't be told: in a shallow clone, or with more than one merge base. Then the two
+    /// commits are compared, which names every file a merge of the two can change, and maybe more.
+    Same,
+    /// At this merge base, before `base`.
+    At(String),
+    /// Nowhere: they have no commit in common.
+    None,
+}
+
+/// As `git diff base...head` reads it, but only where that is sure: see [`Fork`].
+fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
+    let shallow = git(&["rev-parse", "--is-shallow-repository"])?;
+    ensure!(shallow.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&shallow.stderr).trim());
+    if shallow.stdout != b"false\n" {
+        // A merge base found above the cut may not be the one a merge would use.
+        return Ok(Fork::Same);
+    }
+    let out = git(&["merge-base", "--all", "--end-of-options", base, head])?;
+    let found = match out.status.code() {
+        Some(0) => split_lines(&out.stdout),
+        Some(1) if out.stdout.is_empty() && out.stderr.is_empty() => return Ok(Fork::None),
+        _ => anyhow::bail!("git merge-base: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    };
+    let [fork] = found.as_slice() else { return Ok(Fork::Same) };
+    Ok(if *fork == commit(Path::new("."), base)? { Fork::Same } else { Fork::At(fork.clone()) })
+}
+
+fn split_lines(text: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(text).lines().map(str::to_owned).collect()
+}
+
 /// Where the changed files come from.
-enum Change<'a> {
-    Commits(&'a str, &'a str),
+enum Change {
+    Commits(String, String),
     Listed(Vec<String>),
 }
 
-impl Change<'_> {
+impl Change {
     fn paths(&self) -> anyhow::Result<Vec<String>> {
         match self {
             Self::Commits(base, head) => changed(base, head, &[]),
@@ -1640,7 +1718,11 @@ struct There {
 
 impl There {
     fn now() -> anyhow::Result<Self> {
-        let root = work_tree()?.context("--paths with a strict config needs a work tree")?;
+        Self::at(work_tree()?.context("--paths with a strict config needs a work tree")?)
+    }
+
+    /// Two runs of git, however many files are asked about.
+    fn at(root: PathBuf) -> anyhow::Result<Self> {
         // From the top and without a pathspec: an environment variable can make git take `:/` literally.
         let list = |args: &[&str]| {
             let out = Command::new("git").arg("-C").arg(&root).args(args).output().context("start git")?;
@@ -1990,6 +2072,8 @@ fn commit_reader<'a>(base: &'a str, head: &'a str) -> impl Fn(&str) -> Option<St
 /// unreadable file is `None`, a deleted (or never-there) one is `Some("")`, and without a work tree
 /// everything is `None`. A file a sparse checkout leaves out is absent but not deleted, so it is `None`.
 fn file_reader(root: Option<PathBuf>) -> impl Fn(&str) -> Option<String> {
+    // What git tracks, asked for once, on the first file that isn't on disk; `None` inside once git has failed.
+    let index: RefCell<Option<Option<There>>> = RefCell::new(None);
     move |path: &str| {
         let root = root.as_ref()?;
         let rel = Path::new(path);
@@ -2010,30 +2094,22 @@ fn file_reader(root: Option<PathBuf>) -> impl Fn(&str) -> Option<String> {
                 }
                 String::from_utf8(bytes).ok()
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => absent(root, path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut index = index.borrow_mut();
+                absent(index.get_or_insert_with(|| There::at(root.clone()).ok()).as_ref()?, path)
+            }
             Err(_) => None,
         }
     }
 }
 
-/// A path that isn't on disk under `root`: `Some("")` when git knows it deleted, or never knew it, and
-/// `None` when git tracks it there -- a sparse checkout took it, which proves nothing about its contents.
-fn absent(root: &Path, path: &str) -> Option<String> {
-    let listed = |deleted: bool| {
-        let mut args = vec!["ls-files".to_owned()];
-        if deleted {
-            args.push("--deleted".to_owned());
-        }
-        args.push("-z".to_owned());
-        args.push("--".to_owned());
-        args.push(format!(":(literal){path}"));
-        let out = Command::new("git").arg("-C").arg(root).args(&args).output().ok()?;
-        if out.status.success() { Some(split_nul(&out.stdout)) } else { None }
-    };
-    if listed(true)?.iter().any(|p| p == path) {
+/// A path that isn't on disk: `Some("")` when git knows it deleted, or never knew it, and `None` when git
+/// tracks it there -- a sparse checkout took it, which proves nothing about its contents.
+fn absent(there: &There, path: &str) -> Option<String> {
+    if there.deleted.contains(path) {
         return Some(String::new());
     }
-    if listed(false)?.iter().any(|p| p == path) {
+    if there.tracked.contains(path) {
         return None;
     }
     Some(String::new())

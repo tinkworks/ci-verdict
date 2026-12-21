@@ -5,6 +5,11 @@ use std::time::{Duration, Instant};
 
 use ci_verdict::{Config, Job, Settings, judge};
 
+/// A pattern that keeps thousands of places alive at every byte, more than a byte brings.
+fn slow_pattern() -> String {
+    format!("{{{}}}", (0..6000).map(|i| format!("**/a{i}")).collect::<Vec<_>>().join(","))
+}
+
 /// Settings as a program gets them from another language, not from TOML.
 fn settings(json: &str) -> Settings {
     serde_json::from_str(json).expect("settings")
@@ -74,13 +79,65 @@ fn a_path_that_git_would_not_write_runs_everything() {
 
 #[test]
 fn too_much_to_look_at_runs_everything() {
+    // #85: the steps grow with the paths, so a cheap config plans many of them; a fixed 10 million ended at 50,000.
     let config = Config::new(settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["a"]}}}"#)).expect("new");
     let run = |changed: &[String]| config.plan(changed).checks["a"].clone();
     let many = |n: usize| (0..n).map(|i| format!("d/{i:07}")).collect::<Vec<_>>();
-    assert!(!run(&many(50_000)).run);
-    let all = run(&many(1_000_000));
-    assert!(all.run && all.why.contains("too long to look at"), "{}", all.why);
-    assert!(run(&["x".repeat(20_000_000)]).run && !config.covers(&"x".repeat(20_000_000)));
+    assert!(!run(&many(100_000)).run);
+    assert!(!run(&["x".repeat(2_000_000)]).run && config.covers(&"x".repeat(2_000_000)));
+    // A config that costs more a byte than a byte brings runs everything, however short the change.
+    let mut slow = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["a"]}}}"#);
+    slow.full = vec![slow_pattern()];
+    let config = Config::new(slow).expect("new");
+    let all = config.plan(&many(200));
+    assert!(all.checks["a"].run && all.checks["a"].why.contains("too long to look at"), "{}", all.checks["a"].why);
+    assert!(!config.covers(&"x".repeat(2_000)) && config.covers("x"));
+}
+
+/// #85: a config at the entry limit, of patterns that each start with `**/`, ran everything past 82 paths of 36 bytes.
+#[test]
+fn a_thousand_slow_patterns_plan_a_thousand_paths() {
+    let mut text = String::new();
+    for check in 0..10 {
+        text += &format!("[check.c{check}]\npaths = [");
+        for i in 0..99 {
+            text += &format!("'**/d{check}x{i}/**/*.rs',");
+        }
+        text += "]\n";
+    }
+    let config = Config::parse(&text).expect("parse");
+    // c9's patterns match none of them.
+    let changed: Vec<String> = (0..1000).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect();
+    let plan = config.plan(&changed);
+    for (name, check) in &plan.checks {
+        let want = if name == "c9" {
+            "no changed file needs it".to_owned()
+        } else {
+            format!("{} changed", changed[usize::from(name.as_bytes()[1] - b'0')])
+        };
+        assert_eq!(check.why, want, "{name}");
+        assert_eq!(check.run, name != "c9", "{name}");
+    }
+}
+
+/// #86: one budget for a command's paths, not one for each: past it `covers` can't tell and every plan runs everything.
+#[test]
+fn the_steps_are_for_every_path_of_a_command() {
+    let mut slow = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["a"]}}}"#);
+    slow.full = vec![slow_pattern()];
+    let config = Config::new(slow).expect("new");
+    let paths: Vec<String> = (0..100).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect();
+    // Alone, each path is looked at.
+    assert!(config.covers(&paths[99]) && !config.plan(&paths[99..]).checks["a"].run);
+    let start = Instant::now();
+    let mut steps = config.steps(&paths);
+    let looked = paths.iter().take_while(|p| steps.covers(p).is_some()).count();
+    assert!((10..90).contains(&looked), "{looked}");
+    assert!(steps.covers("x").is_none());
+    let rest = steps.plan(&paths[..1]);
+    assert!(rest.checks["a"].run && rest.checks["a"].why.contains("too long to look at"), "{rest:?}");
+    // Under a second in a debug build; with a budget for each path it took 100 times one path.
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
 }
 
 #[test]
@@ -114,17 +171,22 @@ fn a_config_that_costs_too_much_is_refused() {
 
 #[test]
 fn a_slow_pattern_ends() {
-    for pattern in [format!("*a{}", "?".repeat(60_000)), format!("*a{}", "?".repeat(20)), "*a".repeat(30_000), "{a?,*b}".repeat(8000)] {
+    let patterns = [format!("*a{}", "?".repeat(60_000)), format!("*a{}", "?".repeat(20)), "*a".repeat(30_000), "{a?,*b}".repeat(8000)];
+    let path = |len: usize| (0..len).map(|i| if i * 7919 % 13 < 6 { 'a' } else { 'c' }).collect::<String>();
+    for pattern in &patterns {
         let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
-        settings.full = vec![pattern];
-        let config = Config::new(settings).expect("new");
-        let path = |len: usize| (0..len).map(|i| if i * 7919 % 13 < 6 { 'a' } else { 'c' }).collect::<String>();
-        let start = Instant::now();
-        assert!(!config.plan(&[path(15)]).checks["a"].run, "a short path is looked at");
-        assert!(config.plan(&[path(5_000_000)]).checks["a"].run, "a long one is not");
-        // A second in a debug build. Without the limit it is minutes, also in a release build.
-        assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+        settings.full = vec![pattern.clone()];
+        assert!(!Config::new(settings).expect("new").plan(&[path(15)]).checks["a"].run, "a short path is looked at");
     }
+    // A long path brings many steps, and they end all the same: at 256 million.
+    let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
+    settings.full = vec![patterns[0].clone()];
+    let config = Config::new(settings).expect("new");
+    let start = Instant::now();
+    let long = &config.plan(&[path(5_000_000)]).checks["a"];
+    assert!(long.run && long.why.contains("too long to look at"), "{}", long.why);
+    // A few seconds in a debug build. Without the limit it is minutes, also in a release build.
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
 }
 
 #[test]
