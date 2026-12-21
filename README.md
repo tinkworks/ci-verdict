@@ -425,8 +425,9 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`. `--base` is where `--head` left it, their merge
   base, as `git diff base...head` reads it, so a branch behind `origin/main` isn't charged for what main changed since. With no
-  commit in common everything runs. A shallow clone, or two merge bases, compares the two commits instead, which can run more
-  but never less; so does a config that differs between them, which runs everything. Workflow changes aren't scoped to a
+  commit in common everything runs. A shallow clone, or two merge bases, compares the two commits instead, as before
+  this change: a file both sides changed the same way then counts as unchanged, since it is the same at `--base` and
+  `--head`. A config that differs between them runs everything. Workflow changes aren't scoped to a
   job's blocks when `--head` is behind.
 - `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
   nothing in a field it judges — is exit 2, never a pass.
