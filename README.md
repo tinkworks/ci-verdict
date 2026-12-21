@@ -78,9 +78,11 @@ contains = ["cfg(loom)", "[target.'cfg(loom)'.dev-dependencies]"]
 `contains` is an additional, independent trigger, not gated by `paths`: the check runs when a changed file's
 contents hold a substring, whatever its path. The library's `Config::plan` sees paths only, so a `contains`
 check runs there; the command reads the changed files as they are at `--head` (`HEAD` if not given), from git's
-object store whatever is checked out, or in the work tree for `--paths` (at most 1 MiB each — a larger,
-unreadable or non-UTF-8 file, a link or a submodule counts as maybe containing one, so the check runs, and a
-deleted file holds nothing). A name that isn't UTF-8 is read too. `contains` covers no
+object store whatever is checked out, or in the work tree for `--paths`. When two commits are compared, a
+file is read up to 1 MiB: a larger, unreadable or non-UTF-8 file, a link or a submodule counts as maybe
+containing one, so the check runs; a deleted file holds nothing; and a file whose name isn't UTF-8 is read
+too. With `--paths`, a link is read through to its target, as before, and a name that isn't UTF-8 is exit 2.
+`contains` covers no
 path: it is no rule for `strict`, and stops no file from running everything.
 
 A `kani` check is the stable name for the crates with Kani harnesses, so a crate gaining its first harness
