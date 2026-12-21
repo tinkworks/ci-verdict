@@ -230,6 +230,8 @@ impl Config {
         mut find: impl FnMut(&str, &[String]) -> Result<Vec<PathBuf>, E>,
     ) -> Result<Self, E> {
         limit(&settings)?;
+        no_negation(&settings.full, "`full`")?;
+        no_negation(&settings.nothing, "`nothing`")?;
         let patterns = |list: &[String], to: Use| list.iter().map(|p| (p.clone(), to)).collect::<Vec<_>>();
         let mut all = patterns(&settings.full, Use::Full);
         all.extend(patterns(&settings.nothing, Use::Nothing));
@@ -238,6 +240,7 @@ impl Config {
             if c.always == (!c.paths.is_empty() || !c.crates.is_empty() || !c.contains.is_empty() || c.kani) {
                 return Err(Error(format!("check `{name}`: set either `paths`, `crates` and/or `contains`, or `always = true`")).into());
             }
+            no_negation(&c.paths, &format!("check `{name}`: `paths`"))?;
             if c.kani {
                 if !c.crates.is_empty() || !c.contains.is_empty() {
                     return Err(Error(format!("check `{name}`: `kani` uses `paths`, so it can't also set `crates` or `contains`")).into());
@@ -520,6 +523,18 @@ impl Config {
     }
 }
 
+/// Refuses a pattern that starts with `!`. In GitHub's `paths:` and in `.gitignore` it takes files away; here it would be
+/// a name that starts with `!`, so it would match nothing, and the files it was meant to keep would skip their checks.
+fn no_negation(patterns: &[String], whose: &str) -> Result<(), Error> {
+    match patterns.iter().find(|p| p.starts_with('!')) {
+        Some(p) => Err(Error(format!(
+            "{whose} has `{p}`, which starts with `!`: a pattern adds a check and never takes one away, so nothing here \
+             excludes files. For a name that starts with `!`, write `\\!`"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The crate of `crates/<crate>/src/…` or `apps/<crate>/src/…` in `path`, if it is one.
 fn formal_kani_crate(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("crates/").or_else(|| path.strip_prefix("apps/"))?;
@@ -602,6 +617,26 @@ mod tests {
         let plan = Config::parse(CONFIG).unwrap().all("--all was given");
         assert_eq!(plan.checks.keys().collect::<Vec<_>>(), ["deny", "rust", "typos"]);
         assert!(plan.checks.values().all(|c| c.run && c.why == "--all was given"));
+    }
+
+    #[test]
+    fn a_pattern_that_starts_with_a_bang_is_refused() {
+        // The issue's config: `!docs/api/**` would have matched nothing, and `docs/api/spec.yml` skipped every check.
+        for (config, whose) in [
+            ("nothing = ['docs/**', '!docs/api/**', '*.md']\n[check.api]\npaths = ['api/**']\n", "`nothing` has `!docs/api/**`"),
+            ("full = ['!ci/**']\n[check.a]\npaths = ['a/**']\n", "`full` has `!ci/**`"),
+            ("[check.api]\npaths = ['!docs/**', 'api/**']\n", "check `api`: `paths` has `!docs/**`"),
+            ("[check.k]\nkani = true\npaths = ['!x']\n", "check `k`: `paths` has `!x`"),
+        ] {
+            let err = Config::parse(config).expect_err(config).to_string();
+            assert!(err.contains(whose) && err.contains("never takes one away") && err.contains("`\\!`"), "{err}");
+        }
+        // A `!` later in a pattern, a `contains` needle and an escaped `!` are no negation.
+        let config = Config::parse("nothing = ['\\!odd/**', 'a!b']\n[check.a]\npaths = ['a/**']\ncontains = ['!x']\n").expect("parse");
+        for path in ["!odd/x", "a!b"] {
+            assert!(config.covers(path), "{path}");
+        }
+        assert!(!config.covers("odd/x"));
     }
 
     #[test]

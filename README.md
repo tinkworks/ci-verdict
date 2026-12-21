@@ -44,7 +44,9 @@ always = true
 
 `plan` prints one line of JSON with a reason for each check. **In doubt, everything runs:** a changed file that
 nothing in the config covers turns on every check, and so does a change to the config itself. In a glob, `*` stops at
-`/` and `**` doesn't.
+`/` and `**` doesn't. A pattern adds a check and never takes one away, so one that starts with `!`, as in a workflow's
+`paths:` filter or `.gitignore`, is an error rather than a name that matches nothing; for a name that does start with
+`!`, write `\!`.
 
 To make sure every file has a rule, add `strict = true` at the top of the config. A changed file that no pattern covers
 is then exit 2, and the message names it. A change to the config checks every file in the repository, so turning
@@ -75,8 +77,10 @@ contains = ["cfg(loom)", "[target.'cfg(loom)'.dev-dependencies]"]
 
 `contains` is an additional, independent trigger, not gated by `paths`: the check runs when a changed file's
 contents hold a substring, whatever its path. The library's `Config::plan` sees paths only, so a `contains`
-check runs there; the command reads the changed files (at most 1 MiB each — a larger or unreadable file
-counts as maybe containing one, so the check runs, and a deleted file holds nothing). `contains` covers no
+check runs there; the command reads the changed files as they are at `--head` (`HEAD` if not given), from git's
+object store whatever is checked out, or in the work tree for `--paths` (at most 1 MiB each — a larger,
+unreadable or non-UTF-8 file, a link or a submodule counts as maybe containing one, so the check runs, and a
+deleted file holds nothing). A name that isn't UTF-8 is read too. `contains` covers no
 path: it is no rule for `strict`, and stops no file from running everything.
 
 A `kani` check is the stable name for the crates with Kani harnesses, so a crate gaining its first harness
@@ -89,11 +93,13 @@ paths = ["ci/tools.txt", "scripts/verify.sh", "Cargo.lock"]   # optional: change
 ```
 
 At most one check may set `kani`, and not with `always`, `crates` or `contains`. `plan` finds the harness
-crates in the checkout — a crate under `crates/` or `apps/` with a `cfg(…kani…)` line under its `src/` —
-and runs the check for every one of them when a `paths` file changed, and only for its own crate when a
-file under that crate's `src/` changed. With no harness crates it is `false`. The library's `Config::plan`,
-which has no checkout, runs it whenever either rule could need it. `kani` covers no path beyond its `paths`,
-as `contains` does not.
+crates in the checkout, or in the tree of `--head` when that isn't the checkout's — a crate under `crates/` or
+`apps/` with a line under its `src/` that holds `cfg(` or `cfg_attr(` and later the word `kani` (`#[cfg(kani)]`,
+`#[cfg_attr(kani, kani::proof)]` and their nested forms), or the attribute `kani::proof` or
+`kani::proof_for_contract` under any condition — and runs the check for every one of them when a `paths` file
+changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
+`false`. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
+covers no path beyond its `paths`, as `contains` does not.
 
 `kani` prints the same list on its own, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`:
 

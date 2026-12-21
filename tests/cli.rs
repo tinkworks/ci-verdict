@@ -3249,3 +3249,112 @@ fn main_blames_the_lines_under_every_kind_of_mark_and_says_when_it_can_not_tell(
     let (_, out, _) = ci_verdict_err(&root, &["main", "--base", &ids[0], "--logged-at", "HEAD", "--log", "rust=rust.log"]);
     assert!(out.contains("can't tell which merge last changed the line: that line of the file is empty"), "{out}");
 }
+
+const AT_HEAD_CONFIG: &str = "[check.rust]\npaths = ['**/*.rs']\n[check.loom]\npaths = ['Cargo.lock']\ncontains = ['cfg(loom)']\n\
+    [check.kani]\nkani = true\npaths = ['ci/tools.txt']\n";
+
+/// #81: with the checkout at a later commit, `--head` C is judged by C's files, not the checkout's.
+#[test]
+fn plan_head_reads_contents_and_harnesses_at_head_not_the_checkout() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("at_head");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    commit(
+        &root,
+        &[("ci-verdict.toml", Some(AT_HEAD_CONFIG)), ("src/l.rs", Some("fn l() {}\n")), ("crates/proved/src/lib.rs", Some("fn p() {}\n"))],
+    );
+    // C adds `#[cfg(loom)]` and a harness; the next commit takes both out again, and is checked out.
+    commit(&root, &[("src/l.rs", Some("#[cfg(loom)]\nfn l() {}\n")), ("crates/proved/src/harness.rs", Some("#[cfg(kani)] mod h {}\n"))]);
+    commit(&root, &[("src/l.rs", Some("fn l() {}\n")), ("crates/proved/src/harness.rs", Some("fn h() {}\n"))]);
+    let c = ["--base", "HEAD~2", "--head", "HEAD^"];
+    let (code, out, err) = ci_verdict_err(&root, &[&["plan"][..], &c, &["--check", "loom", "--check", "kani"]].concat());
+    assert_eq!((code, out.as_str()), (Some(0), "loom=true\nkani=true\n"), "{err}");
+    assert!(err.contains("loom: src/l.rs contains `cfg(loom)`") && err.contains("proved"), "{err}");
+    let (code, out, err) = kani_run(&root, &[&["kani"][..], &c, &["--event", "push"]].concat());
+    assert_eq!((code, out.as_str()), (Some(0), "kani=proved\n"), "{err}");
+    assert_eq!(kani_run(&root, &[&["kani"][..], &c, &["--event", "workflow_dispatch"]].concat()).1, "kani=proved\n");
+    // The checkout's own commit, named or not, is judged as before: neither is there.
+    for head in [&["--head", "HEAD"][..], &[]] {
+        let (code, out, err) =
+            ci_verdict_err(&root, &[&["plan", "--base", "HEAD^"][..], head, &["--check", "loom", "--check", "kani"]].concat());
+        assert_eq!((code, out.as_str()), (Some(0), "loom=false\nkani=false\n"), "{head:?}: {err}");
+    }
+    // A file deleted at --head holds nothing; one that is a link there can't be read, so it runs.
+    commit(&root, &[("src/l.rs", None)]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD~2", "--head", "HEAD", "--check", "loom"]);
+    assert_eq!((code, out.as_str()), (Some(0), "loom=false\n"), "{err}");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../ci-verdict.toml", root.join("src/link.rs")).expect("symlink");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "link"]);
+        let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--head", "HEAD", "--check", "loom"]);
+        assert_eq!((code, out.as_str()), (Some(0), "loom=true\n"), "{err}");
+        assert!(err.contains("can't read src/link.rs"), "{err}");
+    }
+}
+
+/// #82: Kani's attribute form `#[cfg_attr(kani, kani::proof)]` is a harness.
+#[test]
+fn kani_finds_a_harness_written_as_cfg_attr() {
+    let root = kani_repo("kani_cfg_attr", false);
+    commit(&root, &[("crates/proofs/src/lib.rs", Some("#[cfg_attr(kani, kani::proof)]\nfn check() {}\n"))]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^1", "--check", "kani"]);
+    assert_eq!((code, out.as_str()), (Some(0), "kani=true\n"), "{err}");
+    assert!(err.contains("proofs"), "{err}");
+    assert_eq!(kani_run(&root, &["kani", "--all"]), (Some(0), "kani=proofs\n".into(), String::new()));
+    // A harness under another condition, and one read from --head's tree rather than the checkout.
+    commit(&root, &[("apps/none/src/main.rs", Some("#[cfg_attr(feature = \"verify\", kani::proof)]\nfn main() {}\n"))]);
+    commit(&root, &[("Cargo.lock", Some("lock\n"))]);
+    assert_eq!(kani_run(&root, &["kani", "--all"]).1, "kani=proofs none\n");
+    assert_eq!(kani_run(&root, &["kani", "--base", "HEAD~2", "--head", "HEAD^", "--event", "push"]).1, "kani=none\n");
+}
+
+/// #83: a pattern starting with `!`, written as in GitHub's `paths:`, is a config error, not a name that matches nothing.
+#[test]
+fn a_pattern_starting_with_a_bang_is_a_config_error() {
+    let root = repo("bang");
+    let config =
+        "nothing = [\"docs/**\", \"!docs/api/**\", \"*.md\"]\n[check.api]\npaths = [\"docs/api/**\"]\n[check.spelling]\nalways = true\n";
+    std::fs::write(root.join("bang.toml"), config).expect("write");
+    let (code, out, err) = plan_paths(&root, "docs/api/spec.yml\n", &["--config", "bang.toml"], None);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("`!docs/api/**`") && err.contains("never takes one away") && err.contains("`\\!`"), "{err}");
+    // Escaped, it is a name that starts with `!`.
+    std::fs::write(root.join("bang.toml"), "nothing = ['\\!odd/**']\n[check.a]\npaths = ['a/**']\n").expect("write");
+    let (code, out, err) = plan_paths(&root, "!odd/x\n", &["--config", "bang.toml", "--check", "a"], None);
+    assert_eq!((code, out.as_str()), (Some(0), "a=false\n"), "{err}");
+}
+
+/// #84: a changed file whose name isn't UTF-8 is read, not taken for an empty one. Git holds such a name on any system,
+/// so the commit is made in the index without the file system having to spell it.
+#[cfg(unix)]
+#[test]
+fn contains_reads_a_file_whose_name_isnt_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contains_not_utf8");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    git(&root, &["init", "-q"]);
+    commit(&root, &[("ci-verdict.toml", Some(AT_HEAD_CONFIG)), ("src/ok.rs", Some("fn ok() {}\n"))]);
+    let mut blob = Command::new("git");
+    blob.args(["hash-object", "-w", "--stdin"]).current_dir(&root).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = blob.spawn().expect("git");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"#[cfg(loom)]\nfn x() {}\n").expect("write");
+    let oid = String::from_utf8(child.wait_with_output().expect("git").stdout).expect("oid");
+    let mut info = b"100644,".to_vec();
+    info.extend(oid.trim().as_bytes());
+    info.extend(b",src/\xff.rs");
+    let status = Command::new("git")
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(std::ffi::OsStr::from_bytes(&info))
+        .current_dir(&root)
+        .status()
+        .expect("git");
+    assert!(status.success());
+    git(&root, &["commit", "-qm", "not utf-8"]);
+    let (code, out, err) = ci_verdict_err(&root, &["plan", "--base", "HEAD^1", "--check", "loom"]);
+    assert_eq!((code, out.as_str()), (Some(0), "loom=true\n"), "{err}");
+    assert!(err.contains("src/\u{fffd}.rs contains `cfg(loom)`"), "{err}");
+}
