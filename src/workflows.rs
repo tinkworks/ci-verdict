@@ -1,6 +1,7 @@
-//! Whether a required check always reports: on a pull request and on a merge queue entry, whatever
-//! the jobs it needs did, and with every other job of the workflow feeding it. Pure: it takes the
-//! text of a workflow and answers with one line per problem, or refuses text it cannot judge.
+//! Whether a required check always reports: on a pull request and, when asked, on a merge queue
+//! entry, whatever the jobs it needs did, and with every other job of the workflow feeding it. Pure:
+//! it takes the text of a workflow and answers with one line per problem, or refuses text it cannot
+//! judge.
 //!
 //! The parser is saphyr's, with its defaults kept: aliases are resolved by cloning the anchored
 //! node (past a budget of nodes, so a crafted workflow cannot expand without bound), and a mapping
@@ -25,6 +26,11 @@ pub(crate) struct Judged {
     pub(crate) posted: BTreeSet<String>,
     /// Each job whose check name can't be read from the text, and why: it may post any check.
     pub(crate) unknown: Vec<String>,
+    /// What can't be told of a required check it posts, one line each: never a pass.
+    pub(crate) unsure: Vec<String>,
+    /// It posts a required check and doesn't run on `merge_group`, which wasn't asked about: with a
+    /// merge queue the check would never come.
+    pub(crate) no_merge_group: bool,
 }
 
 /// A job of a workflow, with the fields it was written with.
@@ -35,7 +41,19 @@ struct Job<'a> {
     /// The checks GitHub names it by: `check`, or one for each job of its matrix. `None` when only
     /// GitHub knows them: a name with an expression, a matrix this can't expand, or a `uses:`.
     checks: Option<Vec<String>>,
+    /// For a `continue-on-error:` that is one value of its matrix, what it is for each of `checks`.
+    tolerated: Option<BTreeMap<String, Tolerated>>,
     fields: Vec<(&'a Yaml<'a>, &'a Yaml<'a>)>,
+}
+
+/// Whether GitHub lets a job of a matrix fail without failing the run. Jobs that post the same check
+/// count as the worst of them, the last of these.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Tolerated {
+    No,
+    /// Not told by the matrix, and why.
+    Unsure(String),
+    Yes,
 }
 
 /// What a trigger is written with.
@@ -51,8 +69,10 @@ enum Event<'a> {
 /// Every way a required check in `text` (the workflow `file`) could fail to report, or report green
 /// when a job it needed failed. `required` names the checks and `outside` the jobs of this workflow
 /// deliberately left out of a required job's `needs:`. It also says which required checks the
-/// workflow posts, and which of its jobs post a check whose name only GitHub knows.
-pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[String]) -> anyhow::Result<Judged> {
+/// workflow posts, and which of its jobs post a check whose name only GitHub knows. A workflow that
+/// doesn't run on `merge_group` is a problem only with `merge_queue`: the text can't say whether the
+/// repository has a queue. Without it, the answer says that this was left out.
+pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[String], merge_queue: bool) -> anyhow::Result<Judged> {
     let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
     if docs.len() != 1 {
         bail!("{file}: can't be read as one workflow: it has {} YAML documents", docs.len());
@@ -81,7 +101,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
                 Some(name) => scalar_text(file, name, &format!("job {id}'s name"))?.filter(|name| !name.is_empty()),
             };
             let check = name.clone().unwrap_or_else(|| id.clone());
-            jobs.push(Job { id, check, checks: None, fields });
+            jobs.push(Job { id, check, checks: None, tolerated: None, fields });
         }
     }
     // A matrix's values are read again as written, and only when a job has a strategy.
@@ -93,7 +113,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     let written = raw.as_ref().map(|docs| docs.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs)));
     for job in &mut jobs {
         match checks_of(file, job, written.as_ref()) {
-            Ok(checks) => job.checks = Some(checks),
+            Ok((checks, tolerated)) => (job.checks, job.tolerated) = (Some(checks), tolerated),
             Err(why) => {
                 unknown.push(format!("{file} job {} ({why})", job.id));
                 job.checks = None;
@@ -110,7 +130,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         }
     }
 
-    let mut found: Vec<String> = Vec::new();
+    let (mut found, mut unsure): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut posting: Option<&str> = None;
     let mut posted: BTreeSet<String> = BTreeSet::new();
     for job in &jobs {
@@ -128,7 +148,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
             if job.checks.is_some() {
                 posted.insert(check.clone());
             }
-            found.extend(job_problems(file, job, check, &jobs, &job_ids, &outside_set)?);
+            found.extend(job_problems(file, job, check, &jobs, &job_ids, &outside_set, &mut unsure)?);
         }
     }
 
@@ -139,11 +159,17 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         }
     }
 
+    let mut no_merge_group = false;
     if let Some(check) = posting {
-        found.extend(trigger_problems(file, &top, check)?);
+        let events = events_of(file, &top)?;
+        no_merge_group = !merge_queue && !events.iter().any(|(name, _)| name == "merge_group");
+        found.extend(trigger_problems(file, &events, check, merge_queue)?);
     }
-    Ok(Judged { problems: found, posted, unknown })
+    Ok(Judged { problems: found, posted, unknown, unsure, no_merge_group })
 }
+
+/// The checks a job posts, and what a `continue-on-error:` from its matrix is for each.
+type Posts = (Vec<String>, Option<BTreeMap<String, Tolerated>>);
 
 /// The checks `job` posts, by the names GitHub gives them, or why only GitHub knows them. A job
 /// that calls a reusable workflow posts one check for each job there, named `<this job> / <that
@@ -151,7 +177,8 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
 /// `${{ matrix.<key> }}` put in, or else by its `name:` or id with the combination's values after it:
 /// `test (Linux, 1)`. Any other expression in the name is known only when the job runs. `written`
 /// is each job of the workflow read again with its values as written, for a job with a strategy.
-fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &Yaml<'_>>, String>>) -> Result<Vec<String>, String> {
+/// With the checks comes what a `continue-on-error:` that is one value of the matrix is for each.
+fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &Yaml<'_>>, String>>) -> Result<Posts, String> {
     if field(&job.fields, "uses").is_some() {
         return Err("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned());
     }
@@ -165,13 +192,59 @@ fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &
                 .and_then(|jobs| written_matrix(jobs, &job.id))
                 .and_then(expand)
                 .map_err(|why| format!("its matrix can't be expanded here: {why}"))?;
-            return matrix_names(&job.check, &combos);
+            let names = matrix_names(&job.check, &combos)?;
+            let tolerated = field(&job.fields, "continue-on-error").and_then(|node| match plain(node) {
+                Yaml::Value(Scalar::String(s)) => whole_expression(s).and_then(matrix_key).map(|key| tolerated_by(key, &names, &combos)),
+                _ => None,
+            });
+            let mut checks: Vec<String> = Vec::new();
+            for name in names {
+                if !checks.contains(&name) {
+                    checks.push(name);
+                }
+            }
+            return Ok((checks, tolerated));
         }
     }
     if job.check.contains("${{") {
         return Err("its name is an expression".to_owned());
     }
-    Ok(vec![job.check.clone()])
+    Ok((vec![job.check.clone()], None))
+}
+
+/// What `continue-on-error: ${{ matrix.<key> }}` is for each check of `names`, the check of each job
+/// of `matrix`. GitHub takes only a boolean there, so any other value, a missing one or text such as
+/// `'false'` isn't told.
+fn tolerated_by(key: &str, names: &[String], matrix: &Matrix) -> BTreeMap<String, Tolerated> {
+    let lower = key.to_ascii_lowercase();
+    let mut out: BTreeMap<String, Tolerated> = BTreeMap::new();
+    for (combo, name) in matrix.combos.iter().zip(names) {
+        let one = match matrix.value(combo, &lower) {
+            Some(Value::Bool(false)) => Tolerated::No,
+            Some(Value::Bool(true)) => Tolerated::Yes,
+            Some(Value::Str(text)) => Tolerated::Unsure(format!("which is the text {text:?} for it, not true or false")),
+            Some(Value::Int(i)) => Tolerated::Unsure(format!("which is the number {i} for it, not true or false")),
+            None => Tolerated::Unsure(format!("and its matrix gives it no {key}")),
+        };
+        let worst = out.entry(name.clone()).or_insert(Tolerated::No);
+        if one > *worst {
+            *worst = one;
+        }
+    }
+    out
+}
+
+/// The expression `text` is, when it is one `${{ }}` and nothing else, no space around it either.
+fn whole_expression(text: &str) -> Option<&str> {
+    text.strip_prefix("${{")?.strip_suffix("}}").map(str::trim)
+}
+
+/// The key of `matrix.<key>`, when that is all `expression` is.
+fn matrix_key(expression: &str) -> Option<&str> {
+    expression.strip_prefix("matrix.").filter(|key| {
+        key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    })
 }
 
 /// The most jobs GitHub makes of one matrix: more, and the run fails. It is also the most `include`
@@ -599,8 +672,8 @@ fn filters(lists: &BTreeMap<String, usize>, exclude: &[Yaml<'_>], include: &[Yam
     Ok((excludes, includes))
 }
 
-/// The check each job of `matrix` posts, for a job whose check is `check` as written, without one
-/// twice.
+/// The check each job of `matrix` posts, in the order of its jobs, for a job whose check is `check`
+/// as written. Two jobs can post the same one.
 fn matrix_names(check: &str, matrix: &Matrix) -> Result<Vec<String>, String> {
     if check.matches("${{").count() > NAME_CHARS {
         return Err(format!("its name has more than {NAME_CHARS} expressions"));
@@ -620,9 +693,7 @@ fn matrix_names(check: &str, matrix: &Matrix) -> Result<Vec<String>, String> {
         if name.encode_utf16().count() > NAME_CHARS {
             return Err(format!("the name of one of its jobs is longer than {NAME_CHARS} characters, which GitHub cuts"));
         }
-        if !names.contains(&name) {
-            names.push(name);
-        }
+        names.push(name);
     }
     Ok(names)
 }
@@ -636,13 +707,8 @@ fn put_in(template: &str, matrix: &Matrix, combo: &Combo) -> Result<String, Stri
         let after = &rest[start + 3..];
         let end = after.find("}}").ok_or_else(|| "its name has a `${{` without `}}`".to_owned())?;
         let expression = after[..end].trim();
-        let key = expression
-            .strip_prefix("matrix.")
-            .filter(|key| {
-                key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            })
-            .ok_or_else(|| format!("its name has the expression `{expression}`, which isn't one matrix value"))?;
+        let key =
+            matrix_key(expression).ok_or_else(|| format!("its name has the expression `{expression}`, which isn't one matrix value"))?;
         let value = matrix
             .value(combo, &key.to_ascii_lowercase())
             .ok_or_else(|| format!("its name has matrix.{key}, which one of its jobs doesn't have"))?;
@@ -844,7 +910,7 @@ fn can_skip(file: &str, job: &Job<'_>) -> anyhow::Result<bool> {
 }
 
 /// The problems with one job that posts the required check `check`: its `if:`, its `continue-on-error:`, and
-/// the jobs it does or doesn't need.
+/// the jobs it does or doesn't need. What can't be told goes to `unsure`.
 fn job_problems(
     file: &str,
     job: &Job<'_>,
@@ -852,6 +918,7 @@ fn job_problems(
     jobs: &[Job<'_>],
     job_ids: &BTreeSet<&str>,
     outside_set: &BTreeSet<&str>,
+    unsure: &mut Vec<String>,
 ) -> anyhow::Result<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
     let needs = match field(&job.fields, "needs") {
@@ -887,17 +954,17 @@ fn job_problems(
         found.push(format!("{file}: job {} posts the required check {}, but its if: ({shown}) can skip it, {skipped}", job.id, check));
     }
     if let Some(node) = field(&job.fields, "continue-on-error") {
-        let is_false = match plain(node) {
-            Yaml::Value(Scalar::Boolean(false)) => true,
-            Yaml::Value(Scalar::String(s)) => s.trim() == "false",
-            _ => false,
-        };
-        if !is_false {
-            let shown = scalar_text(file, node, &format!("job {}'s continue-on-error", job.id))?.unwrap_or_else(|| "(empty)".to_owned());
-            found.push(format!(
+        let shown = scalar_text(file, node, &format!("job {}'s continue-on-error", job.id))?.unwrap_or_else(|| "(empty)".to_owned());
+        match tolerated(job, check, &shown) {
+            Tolerated::No => {}
+            Tolerated::Yes => found.push(format!(
                 "{file}: job {} posts the required check {} with continue-on-error: {shown}: its failure wouldn't fail the run",
                 job.id, check
-            ));
+            )),
+            Tolerated::Unsure(why) => unsure.push(format!(
+                "{file}: can't tell whether a failure of job {}, which posts the required check {}, would fail the run: its continue-on-error: is {shown}, {why}",
+                job.id, check
+            )),
         }
     }
     for need in &needs {
@@ -924,13 +991,36 @@ fn job_problems(
     Ok(found)
 }
 
-/// How the triggers filter or miss the events a required check must report on.
-fn trigger_problems<'a>(file: &str, top: &[(&'a Yaml<'a>, &'a Yaml<'a>)], check: &str) -> anyhow::Result<Vec<String>> {
+/// Whether `job` may fail without failing the run where it posts `check`, by its `continue-on-error:`
+/// as `written`. Only `false` is no. A value of its matrix is judged by the jobs that post `check`, or
+/// by all of them for the check of a skipped job, which none of them posts. An expression that may
+/// use the matrix in another way isn't told; any other may be true.
+fn tolerated(job: &Job<'_>, check: &str, written: &str) -> Tolerated {
+    if written.trim() == "false" {
+        return Tolerated::No;
+    }
+    if !(written.contains("${{") && written.to_ascii_lowercase().contains("matrix")) {
+        return Tolerated::Yes;
+    }
+    job.tolerated
+        .as_ref()
+        .and_then(|by_check| by_check.get(check).or_else(|| by_check.values().max()).cloned())
+        .unwrap_or_else(|| Tolerated::Unsure("which isn't one value of a matrix that can be read here".to_owned()))
+}
+
+/// How the triggers filter or miss the events a required check must report on. Not running on
+/// `merge_group` counts only with `merge_queue`; how a trigger that is written filters always does.
+fn trigger_problems(file: &str, events: &[(String, Event<'_>)], check: &str, merge_queue: bool) -> anyhow::Result<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
-    let events = events_of(file, top)?;
     for event in ["pull_request", "merge_group"] {
         let Some((_, config)) = events.iter().find(|(name, _)| name == event) else {
-            found.push(format!("{file} posts the required check {check} but doesn't run on {event}: the check never comes"));
+            if event == "pull_request" {
+                found.push(format!("{file} posts the required check {check} but doesn't run on {event}: the check never comes"));
+            } else if merge_queue {
+                found.push(format!(
+                    "{file} posts the required check {check} but doesn't run on {event}: in a merge queue the check never comes"
+                ));
+            }
             continue;
         };
         let bare: Vec<(&Yaml<'_>, &Yaml<'_>)> = Vec::new();
@@ -1125,17 +1215,17 @@ mod tests {
     use super::*;
 
     fn check(text: &str) -> Vec<String> {
-        problems("w.yml", text, &["ci".to_owned()], &[]).expect("a workflow that can be read").problems
+        problems("w.yml", text, &["ci".to_owned()], &[], true).expect("a workflow that can be read").problems
     }
 
     fn check_outside(text: &str, outside: &[&str]) -> Vec<String> {
         let outside: Vec<String> = outside.iter().map(|s| (*s).to_owned()).collect();
-        problems("w.yml", text, &["ci".to_owned()], &outside).expect("a workflow that can be read").problems
+        problems("w.yml", text, &["ci".to_owned()], &outside, true).expect("a workflow that can be read").problems
     }
 
     fn check_required(text: &str, required: &[&str]) -> Vec<String> {
         let required: Vec<String> = required.iter().map(|s| (*s).to_owned()).collect();
-        problems("w.yml", text, &required, &[]).expect("a workflow that can be read").problems
+        problems("w.yml", text, &required, &[], true).expect("a workflow that can be read").problems
     }
 
     fn has(found: &[String], part: &str) {
@@ -1376,11 +1466,11 @@ jobs:
     fn the_required_checks_posted_are_named() {
         let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    runs-on: x\n  verdict:\n    name: ci\n    if: always()\n    needs: test\n    runs-on: x\n";
         let required = ["ci".to_owned(), "tset".to_owned(), "test".to_owned()];
-        let judged = problems("w.yml", text, &required, &["test".to_owned()]).expect("a workflow that can be read");
+        let judged = problems("w.yml", text, &required, &["test".to_owned()], true).expect("a workflow that can be read");
         // `test` by its id, `ci` by its name; `verdict` is not a check here, and `tset` no job's.
         assert_eq!(judged.posted, ["ci".to_owned(), "test".to_owned()].into_iter().collect::<BTreeSet<_>>());
         assert_eq!(judged.unknown, Vec::<String>::new());
-        let judged = problems("w.yml", text, &["tset".to_owned()], &[]).expect("a workflow that can be read");
+        let judged = problems("w.yml", text, &["tset".to_owned()], &[], true).expect("a workflow that can be read");
         assert!(judged.posted.is_empty() && judged.problems.is_empty(), "{:?}", judged.problems);
     }
 
@@ -1399,7 +1489,7 @@ jobs:
             ("    uses: other/repo/.github/workflows/w.yml@v1\n", "calls a reusable workflow"),
         ] {
             let text = format!("on: [pull_request, merge_group]\njobs:\n  test:\n{job}    runs-on: x\n");
-            let judged = problems("w.yml", &text, &["ci".to_owned()], &[]).expect("a workflow that can be read");
+            let judged = problems("w.yml", &text, &["ci".to_owned()], &[], true).expect("a workflow that can be read");
             assert_eq!(judged.unknown.len(), 1, "{text}");
             assert!(judged.unknown[0].starts_with("w.yml job test (") && judged.unknown[0].contains(why), "{:?}", judged.unknown);
         }
@@ -1408,7 +1498,7 @@ jobs:
             ["    strategy:\n      fail-fast: false\n", "    strategy:\n      matrix:\n        os: [Linux]\n", "    name: Test\n", ""]
         {
             let text = format!("on: [pull_request, merge_group]\njobs:\n  test:\n{job}    runs-on: x\n");
-            let judged = problems("w.yml", &text, &["ci".to_owned()], &[]).expect("a workflow that can be read");
+            let judged = problems("w.yml", &text, &["ci".to_owned()], &[], true).expect("a workflow that can be read");
             assert_eq!(judged.unknown, Vec::<String>::new(), "{text}");
         }
     }
@@ -1423,7 +1513,8 @@ jobs:
         let check = field(&fields, "name").map_or_else(|| "test".to_owned(), |name| scalar_text("w.yml", name, "").unwrap().unwrap());
         let written = load_as_written(&text);
         let written = written.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs));
-        checks_of("w.yml", &Job { id: "test".to_owned(), check, checks: None, fields }, Some(&written))
+        checks_of("w.yml", &Job { id: "test".to_owned(), check, checks: None, tolerated: None, fields }, Some(&written))
+            .map(|(checks, _)| checks)
     }
 
     fn matrix(matrix: &str) -> Result<Vec<String>, String> {
@@ -1622,7 +1713,7 @@ jobs:
         // The workflow of #94: `Linux / test` is posted, and its `if:` can skip it.
         let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: ${{ matrix.os }} / test\n    if: github.event_name == 'pull_request'\n    strategy:\n      matrix:\n        os: [Linux, macOS]\n    runs-on: x\n";
         let required = ["Linux / test".to_owned(), "macOS / test".to_owned()];
-        let judged = problems("w.yml", text, &required, &[]).expect("a workflow that can be read");
+        let judged = problems("w.yml", text, &required, &[], true).expect("a workflow that can be read");
         assert_eq!(judged.posted, required.iter().cloned().collect::<BTreeSet<_>>());
         assert_eq!(judged.unknown, Vec::<String>::new());
         has(
@@ -1636,7 +1727,7 @@ jobs:
         // Without the `if:` there is nothing to say, and the name as written is no check.
         let fixed = text.replace("    if: github.event_name == 'pull_request'\n", "");
         assert_eq!(check_required(&fixed, &["Linux / test"]), Vec::<String>::new());
-        let judged = problems("w.yml", &fixed, &["${{ matrix.os }} / test".to_owned()], &[]).expect("a workflow that can be read");
+        let judged = problems("w.yml", &fixed, &["${{ matrix.os }} / test".to_owned()], &[], true).expect("a workflow that can be read");
         assert!(judged.posted.is_empty() && judged.problems.is_empty(), "{:?}", judged.problems);
     }
 
@@ -1776,7 +1867,7 @@ jobs:
             // The same key twice.
             "on:\n  pull_request:\n  pull_request:\njobs:\n  ci:\n    runs-on: x\n",
         ] {
-            assert!(problems("w.yml", text, &["ci".to_owned()], &[]).is_err(), "read as fine: {text:?}");
+            assert!(problems("w.yml", text, &["ci".to_owned()], &[], true).is_err(), "read as fine: {text:?}");
         }
     }
 
@@ -1797,5 +1888,139 @@ jobs:
         assert_eq!(job_info("w.yml", text, "feat").unwrap().expect("the job").blocked.as_deref(), Some("it builds with features"));
         assert!(job_info("w.yml", text, "ghost").unwrap().is_none());
         assert!(job_info("w.yml", "on: [pull_request\n", "test").is_err());
+    }
+
+    fn judged(text: &str, required: &[&str], merge_queue: bool) -> Judged {
+        let required: Vec<String> = required.iter().map(|s| (*s).to_owned()).collect();
+        problems("w.yml", text, &required, &[], merge_queue).expect("a workflow that can be read")
+    }
+
+    /// #95: only a merge queue needs `merge_group`, and the workflow can't say whether there is one.
+    #[test]
+    fn a_missing_merge_group_is_a_problem_only_with_a_merge_queue() {
+        for on in ["on: pull_request\n", "on: [pull_request, push]\n", "on:\n  pull_request:\n"] {
+            let text = format!("{on}jobs:\n  ci:\n    runs-on: x\n");
+            let without = judged(&text, &["ci"], false);
+            assert!(without.problems.is_empty() && without.no_merge_group, "{on}: {:?}", without.problems);
+            let with = judged(&text, &["ci"], true);
+            assert!(!with.no_merge_group && with.problems.len() == 1, "{on}: {:?}", with.problems);
+            has(&with.problems, "doesn't run on merge_group: in a merge queue the check never comes");
+            // A workflow without a required check has nothing left out.
+            assert!(!judged(&text, &["other"], false).no_merge_group, "{on}");
+        }
+        let both = judged("on: [pull_request, merge_group]\njobs:\n  ci:\n    runs-on: x\n", &["ci"], false);
+        assert!(both.problems.is_empty() && !both.no_merge_group);
+        // Without the option, all else is still judged: `pull_request`, and a merge_group that is written.
+        for (text, says) in [
+            ("on: push\njobs:\n  ci:\n    runs-on: x\n", "doesn't run on pull_request: the check never comes"),
+            ("jobs:\n  ci:\n    runs-on: x\n", "doesn't run on pull_request"),
+            ("on:\n  pull_request:\n    paths: [a]\njobs:\n  ci:\n    runs-on: x\n", "filters pull_request by paths"),
+            ("on:\n  pull_request:\n  merge_group:\n    paths: [a]\njobs:\n  ci:\n    runs-on: x\n", "filters merge_group by paths"),
+        ] {
+            has(&judged(text, &["ci"], false).problems, says);
+        }
+        let other = "on:\n  pull_request:\n  merge_group: 1\njobs:\n  ci:\n    runs-on: x\n";
+        assert!(problems("w.yml", other, &["ci".to_owned()], &[], false).is_err());
+    }
+
+    fn lenient(matrix: &str, value: &str) -> String {
+        format!(
+            "on: [pull_request, merge_group]\njobs:\n  test:\n    continue-on-error: {value}\n    strategy:\n      matrix:\n{matrix}    runs-on: x\n"
+        )
+    }
+
+    /// #104: each job of a matrix is judged by its own `continue-on-error`.
+    #[test]
+    fn continue_on_error_from_a_matrix_is_judged_job_by_job() {
+        // GitHub's own example: the stable versions may not fail, the experimental one may.
+        let own = "        node: [18, 20]\n        experimental: [false]\n        include:\n          - node: 22\n            experimental: true\n";
+        // The value comes with an include entry that adds to a combination; the other has none.
+        let added = "        node: [18, 20, 22]\n        include:\n          - {node: 20, experimental: true}\n          - {node: 18, experimental: false}\n";
+        // A later include entry wins over an earlier one.
+        let later =
+            "        node: [18, 20]\n        include:\n          - experimental: true\n          - {node: 18, experimental: false}\n";
+        for (matrix, required, says) in [
+            (own, "test (18, false)", ""),
+            (own, "test (20, false)", ""),
+            (own, "test (22, true)", "yes"),
+            (added, "test (18)", ""),
+            (added, "test (20)", "yes"),
+            (added, "test (22)", "and its matrix gives it no experimental"),
+            (later, "test (18)", ""),
+            (later, "test (20)", "yes"),
+            ("        experimental: ['false']\n", "test (false)", "which is the text \"false\" for it"),
+            ("        experimental: ['true']\n", "test (true)", "which is the text \"true\" for it"),
+            ("        experimental: [0]\n", "test (0)", "which is the number 0 for it"),
+            ("        other: [a]\n", "test (a)", "and its matrix gives it no experimental"),
+            ("        EXPERIMENTAL: [False]\n", "test (false)", ""),
+        ] {
+            for value in ["${{ matrix.experimental }}", "'${{matrix.Experimental}}'"] {
+                let j = judged(&lenient(matrix, value), &[required], true);
+                assert!(j.posted.contains(required), "{required}: {matrix}");
+                match says {
+                    "" => assert!(j.problems.is_empty() && j.unsure.is_empty(), "{required}: {:?} {:?}", j.problems, j.unsure),
+                    "yes" => {
+                        assert!(j.unsure.is_empty() && j.problems.len() == 1, "{required}: {:?} {:?}", j.problems, j.unsure);
+                        has(&j.problems, "its failure wouldn't fail the run");
+                    }
+                    why => {
+                        assert!(j.problems.is_empty() && j.unsure.len() == 1, "{required}: {:?} {:?}", j.problems, j.unsure);
+                        assert!(
+                            j.unsure[0].starts_with("w.yml: can't tell whether") && j.unsure[0].to_lowercase().contains(why),
+                            "{:?}",
+                            j.unsure
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Jobs that post one name are judged together: one that may fail is enough, in either order.
+    #[test]
+    fn continue_on_error_of_jobs_with_one_name_is_the_worst_of_them() {
+        for (values, problem, unsure) in [
+            ("[false, true]", 1, 0),
+            ("[true, false]", 1, 0),
+            ("[false, 'x']", 0, 1),
+            ("['x', false]", 0, 1),
+            ("['x', true]", 1, 0),
+            ("[true, 'x']", 1, 0),
+        ] {
+            let text = lenient(&format!("        os: [a]\n        ok: {values}\n"), "${{ matrix.ok }}\n    name: ${{ matrix.os }}");
+            let j = judged(&text, &["a"], true);
+            assert_eq!((j.problems.len(), j.unsure.len()), (problem, unsure), "{values}: {:?} {:?}", j.problems, j.unsure);
+        }
+    }
+
+    /// What isn't one value of a matrix that is written can't be told, and an expression without the matrix may be true.
+    #[test]
+    fn continue_on_error_that_the_matrix_does_not_settle_is_never_a_pass() {
+        let matrix = "        x: [false]\n";
+        for value in [
+            "${{ !matrix.x }}",
+            "${{ matrix.x || false }}",
+            "${{ matrix['x'] }}",
+            "${{ MATRIX.x }}",
+            "${{ matrix.x }}${{ matrix.x }}",
+            " ${{ matrix.x }}",
+            "${{ matrix.x }}\\n",
+        ] {
+            let j = judged(&lenient(matrix, &format!("\"{value}\"")), &["test (false)"], true);
+            assert_eq!((j.problems.len(), j.unsure.len()), (0, 1), "{value}: {:?} {:?}", j.problems, j.unsure);
+        }
+        for value in ["true", "${{ github.event_name == 'push' }}", "matrix.x", ""] {
+            let j = judged(&lenient(matrix, value), &["test (false)"], true);
+            assert_eq!((j.problems.len(), j.unsure.len()), (1, 0), "{value}: {:?} {:?}", j.problems, j.unsure);
+        }
+        // No matrix at all, and one only GitHub expands, beside a job that does post the name.
+        let none = "on: [pull_request, merge_group]\njobs:\n  ci:\n    continue-on-error: ${{ matrix.x }}\n    runs-on: x\n";
+        assert_eq!(judged(none, &["ci"], true).unsure.len(), 1);
+        let hidden = "on: [pull_request, merge_group]\njobs:\n  a:\n    name: ci\n    continue-on-error: ${{ matrix.x }}\n    strategy:\n      matrix: ${{ fromJSON('{}') }}\n    runs-on: x\n  ci:\n    if: always()\n    needs: a\n    runs-on: x\n";
+        let j = judged(hidden, &["ci"], true);
+        assert!(j.posted.contains("ci") && j.unsure.len() == 1, "{:?}", j.unsure);
+        // The check of the job when GitHub skips it, before the matrix: judged by all of its jobs.
+        let skipped = lenient("        x: [false, true]\n", "${{ matrix.x }}\n    if: github.actor == 'a'");
+        has(&judged(&skipped, &["test"], true).problems, "wouldn't fail the run");
     }
 }

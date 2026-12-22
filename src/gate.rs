@@ -4,16 +4,44 @@
 
 use std::fmt::Write;
 
-use serde::de::{MapAccess, Visitor};
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 /// One entry of GitHub's `toJSON(needs)`, as `result`'s `Job` is in the library: only its result matters here, and
 /// this is the command's own copy, so the library's type need not grow a way to read it back. `None` when the entry has
 /// no `result`, or a `null` one.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NeedsJob {
-    #[serde(default)]
     pub(crate) result: Option<String>,
+}
+
+/// Written out, as serde's own takes a list for the struct too: `["success"]` would be a result.
+impl<'de> Deserialize<'de> for NeedsJob {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JobVisitor;
+
+        impl<'de> Visitor<'de> for JobVisitor {
+            type Value = NeedsJob;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with the job's result")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<NeedsJob, A::Error> {
+                let mut result: Option<Option<String>> = None;
+                while let Some(key) = access.next_key::<String>()? {
+                    if key != "result" {
+                        access.next_value::<IgnoredAny>()?;
+                    } else if result.replace(access.next_value()?).is_some() {
+                        return Err(A::Error::duplicate_field("result"));
+                    }
+                }
+                Ok(NeedsJob { result: result.flatten() })
+            }
+        }
+
+        deserializer.deserialize_map(JobVisitor)
+    }
 }
 
 /// `needs` as a list, in the order the JSON gives them, as the script's `jq` listed them: the map that
@@ -34,7 +62,8 @@ impl<'de> Deserialize<'de> for Needs {
 
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Needs, A::Error> {
                 let mut needs: Vec<(String, NeedsJob)> = Vec::new();
-                while let Some((name, job)) = access.next_entry()? {
+                while let Some(name) = access.next_key::<String>()? {
+                    let job = access.next_value().map_err(|e| A::Error::custom(format!("job {}: {e}", visible(&name))))?;
                     // A name repeated in the JSON is one job, with the last result, as in `jq`'s object.
                     match needs.iter_mut().find(|(seen, _)| seen == &name) {
                         Some((_, seen)) => *seen = job,
@@ -171,6 +200,34 @@ mod tests {
                 assert!(v.summary.starts_with("## ci: can't tell at 123456789\n"), "{}", v.summary);
                 assert!(v.summary.contains(&format!("\nCan't tell: {}\n", v.unknown[0])), "{}", v.summary);
             }
+        }
+    }
+
+    /// #104: a list was read as the job's fields in order, so `["success"]` was green. What isn't an object with a text
+    /// or `null` as its one `result` isn't GitHub's `needs`, and the error names the job.
+    #[test]
+    fn an_entry_or_a_result_of_another_shape_is_refused() {
+        for entry in [
+            r#"["success"]"#,
+            "[]",
+            r#"[["success"]]"#,
+            r#""success""#,
+            "null",
+            "true",
+            "1",
+            r#"{"result":["success"]}"#,
+            r#"{"result":{"success":true}}"#,
+            r#"{"result":true}"#,
+            r#"{"result":0}"#,
+            r#"{"result":"failure","result":"success"}"#,
+            r#"{"result":null,"result":"success"}"#,
+        ] {
+            let needs = format!(r#"{{"lint":{{"result":"success"}},"rust":{entry}}}"#);
+            let e = serde_json::from_str::<Needs>(&needs).expect_err(&needs).to_string();
+            assert!(e.starts_with("job rust: "), "{needs}: {e}");
+        }
+        for needs in [r#"[["rust",{"result":"success"}]]"#, "[]", "null", r#""success""#] {
+            assert!(serde_json::from_str::<Needs>(needs).is_err(), "{needs}");
         }
     }
 

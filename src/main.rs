@@ -123,7 +123,9 @@ cancelled, one line each naming the job and the result. Red wins over 2.")]
 report, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
 workflows by that name: a misspelled name, a check from outside them (a GitHub App), or, when a job's check name \
 can't be read from its workflow (an expression other than a matrix value, a matrix that can't be expanded exactly, a \
-reusable workflow), one that can't be told.")]
+reusable workflow), one that can't be told; or whether a failure of a job that posts one fails the run can't be told, as \
+its continue-on-error: comes from its matrix and isn't true or false there. A line that starts with `not checked:` \
+changes no exit code.")]
     Workflows {
         /// The directory of workflows.
         #[arg(long, default_value = ".github/workflows")]
@@ -137,6 +139,11 @@ reusable workflow), one that can't be told.")]
         /// `<workflow>:<job>`, with its reason where it is left out. Can be given more than once.
         #[arg(long = "outside", value_name = "WORKFLOW:JOB")]
         outside: Vec<String>,
+        /// The repository has a merge queue, or is to get one: a required check must run on
+        /// `merge_group` too. The workflows can't say whether there is a queue, so without this a
+        /// workflow that doesn't run there is no problem, and a line says that it wasn't checked.
+        #[arg(long = "merge-queue")]
+        merge_queue: bool,
     },
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
@@ -366,7 +373,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
-        Cmd::Workflows { dir, required, outside } => workflows(&dir, required, &outside),
+        Cmd::Workflows { dir, required, outside, merge_queue } => workflows(&dir, required, &outside, merge_queue),
         Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
                 return fetch_main(&run, repo, branch, sha, workflow, github_url);
@@ -399,8 +406,9 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
 /// `workflows`: one line per problem on stderr and exit 1, nothing and exit 0. A directory or
 /// workflow that can't be read or parsed is an error (exit 2), never a pass, and so is a required
 /// check that no job of them posts by its name: one line each, saying whether a job whose check
-/// name isn't written in the workflow could be the one.
-fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::Result<ExitCode> {
+/// name isn't written in the workflow could be the one. So is one whose job may or may not fail the
+/// run. Without `merge_queue`, one more line names the workflows that would never report in a queue.
+fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue: bool) -> anyhow::Result<ExitCode> {
     ensure!(required.iter().all(|name| !name.is_empty()), "--required: a name is empty");
     let by_default = required.is_empty();
     let required = if by_default { vec!["ci".to_owned()] } else { required };
@@ -422,7 +430,8 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
     }
     files.sort();
     ensure!(!files.is_empty(), "{}: no workflows (.yml or .yaml) in it", dir.display());
-    let (mut red, mut seen) = (false, BTreeSet::new());
+    let (mut red, mut unsure, mut seen) = (false, false, BTreeSet::new());
+    let mut no_merge_group: Vec<&str> = Vec::new();
     let (mut posted, mut unknown) = (BTreeSet::new(), Vec::new());
     for (file, path) in &files {
         seen.insert(file.clone());
@@ -431,11 +440,15 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
             Some(jobs) => jobs,
             None => &[],
         };
-        let judged = workflows::problems(file, &text, &required, jobs).with_context(|| format!("{}", path.display()))?;
-        for problem in &judged.problems {
+        let judged = workflows::problems(file, &text, &required, jobs, merge_queue).with_context(|| format!("{}", path.display()))?;
+        for problem in judged.problems.iter().chain(&judged.unsure) {
             eprintln!("ci-verdict workflows: {}", escaped(problem));
         }
         red |= !judged.problems.is_empty();
+        unsure |= !judged.unsure.is_empty();
+        if judged.no_merge_group {
+            no_merge_group.push(file);
+        }
         posted.extend(judged.posted);
         unknown.extend(judged.unknown);
     }
@@ -472,7 +485,14 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
         };
         eprintln!("ci-verdict workflows: {}", escaped(&line));
     }
-    Ok(if missing {
+    if !no_merge_group.is_empty() {
+        let line = format!(
+            "not checked: merge_group, which these workflows with a required check don't run on: {}. In a merge queue the check would never come: if this repository has one, give --merge-queue",
+            no_merge_group.join(", ")
+        );
+        eprintln!("ci-verdict workflows: {}", escaped(&line));
+    }
+    Ok(if missing || unsure {
         ExitCode::from(2)
     } else if red {
         ExitCode::from(1)
