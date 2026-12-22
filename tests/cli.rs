@@ -51,6 +51,28 @@ fn a_plan_is_judged_against_what_ran() {
     }
 }
 
+/// #100's rows, for `result`: none of them is green, with a planned check or with one that isn't asked for.
+#[test]
+fn result_is_never_green_for_a_missing_or_unknown_result() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("result_unknown");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    for (run, plan) in [(true, "run.json"), (false, "not_run.json")] {
+        std::fs::write(root.join(plan), format!(r#"{{"checks":{{"rust":{{"run":{run},"why":"x"}}}}}}"#)).expect("write");
+        for (needs, code) in [
+            (r"{}", 1),
+            (r#"{"rust":{}}"#, 2),
+            (r#"{"rust":{"result":""}}"#, 1),
+            (r#"{"rust":{"result":"timed_out"}}"#, 1),
+            (r#"{"rust":{"Result":"failure"}}"#, 2),
+        ] {
+            std::fs::write(root.join("needs.json"), needs).expect("write");
+            let (got, summary) = ci_verdict(&root, &["result", "--plan", plan, "--needs", "needs.json"]);
+            assert_eq!(got, Some(code), "{plan} {needs}: {summary}");
+        }
+    }
+}
+
 #[test]
 fn what_cannot_be_decided_is_neither_green_nor_red() {
     let root = repo("errors");
@@ -2959,6 +2981,52 @@ fn gate_is_the_required_check_without_a_plan() {
     assert_eq!(gate_run(&world, &["gate", "--needs", "bad.json"], &[]).0, Some(2));
     assert_eq!(gate_run(&world, &["gate"], &[]).0, Some(2));
     assert_eq!(gate_run(&world, &["gate", "--needs", "gone.json"], &[]).0, Some(2));
+}
+
+/// #100: what `gate` can't read is exit 2, never green.
+#[cfg(unix)]
+#[test]
+fn gate_can_not_tell_a_missing_or_unknown_result_or_no_job() {
+    let world = gate_world("gate_unknown");
+    let (prev, sha) = ("1".repeat(40), "2".repeat(40));
+    std::fs::write(world.fake.join("compare.json"), format!(r#"{{"commits":[{{"sha":"{sha}","commit":{{"message":"a merge"}}}}]}}"#))
+        .expect("write");
+    let runs = format!(
+        r#"{{"workflow_runs":[{{"id":999,"head_sha":"{sha}","conclusion":"success"}},{{"id":998,"head_sha":"{prev}","conclusion":"success"}}]}}"#
+    );
+    std::fs::write(world.fake.join("prev.json"), runs).expect("write");
+
+    // A missing, empty or unknown result, or no job at all, is exit 2 on every event, naming the job and the
+    // result; red wins over it.
+    for (needs, says) in [
+        (r"{}", "ci-verdict gate: needs is empty: the job that runs the gate needs nothing, so no job was judged\n"),
+        (r#"{"rust":{}}"#, "ci-verdict gate: job rust has no result\n"),
+        (
+            r#"{"rust":{"result":""}}"#,
+            "ci-verdict gate: job rust has the result \"\", which is none of success, skipped, failure and cancelled\n",
+        ),
+        (
+            r#"{"rust":{"result":"timed_out"}}"#,
+            "ci-verdict gate: job rust has the result \"timed_out\", which is none of success, skipped, failure and cancelled\n",
+        ),
+        (r#"{"rust":{"Result":"failure"}}"#, "ci-verdict gate: job rust has no result\n"),
+    ] {
+        for event in ["pull_request", "push", "merge_group", "workflow_dispatch"] {
+            let (code, out, err) = gate_run(&world, &["gate", "--event", event, "--sha", &sha], &[("NEEDS", needs)]);
+            assert_eq!((code, err.as_str()), (Some(2), says), "{needs} on {event}: {out}");
+            assert!(out.starts_with("## ci: can't tell at 222222222\n") && !out.contains("::error"), "{needs} on {event}: {out}");
+        }
+    }
+    let (code, out, err) =
+        gate_run(&world, &["gate", "--event", "pull_request", "--sha", &sha], &[("NEEDS", r#"{"a":{"result":"failure"},"b":{}}"#)]);
+    assert_eq!((code, err.as_str()), (Some(1), "ci-verdict gate: job b has no result\n"), "{out}");
+    assert!(out.starts_with("## ci: red at 222222222\n\nFailed: a\n"), "{out}");
+
+    // On a push, a gate that can't tell still reports the range, but not as main turned red.
+    let args = ["gate", "--event", "push", "--repo", "o/r", "--sha", &sha, "--run", "999"];
+    let (code, out, _) = gate_run(&world, &args, &[("NEEDS", r#"{"rust":{}}"#)]);
+    assert_eq!(code, Some(2), "{out}");
+    assert!(out.contains("Covers 1 merge(s) since 111111111 (green)") && !out.contains("Bisect") && !out.contains("::error"), "{out}");
 }
 
 /// `kani` with neither `GITHUB_OUTPUT` nor `EVENT` from the environment leaking in.

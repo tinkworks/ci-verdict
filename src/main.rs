@@ -93,6 +93,10 @@ enum Cmd {
     },
     /// The one required check of a workflow, without a plan: red if a job it needs failed or was cancelled, or if a
     /// dispatch ran no job. Unlike `result`, a skipped job is fine here.
+    #[command(after_help = "Exit codes: 0 every job it needs succeeded or was skipped; 1 red: a job failed or was \
+cancelled, or a dispatch skipped every job; 2 can't tell: `needs` can't be read or parsed, is empty (the job needs \
+nothing, on every event), or a job has no result, an empty one or one other than success, skipped, failure and \
+cancelled, one line each naming the job and the result. Red wins over 2.")]
     Gate {
         /// GitHub's `toJSON(needs)`, in a file, or `-` for stdin. Defaults to `$NEEDS`, parsed as JSON.
         #[arg(long, value_name = "FILE")]
@@ -484,7 +488,7 @@ fn gate_value(flag: Option<String>, envs: &[&str]) -> Option<String> {
 /// `gate`: the verdict of `gate::verdict`, its head and, on a push, the range it covers, to `$GITHUB_STEP_SUMMARY`
 /// when that names a file and to stdout otherwise. The range is best-effort: without a repo, a sha and a run id that
 /// parses, or when `gh` can't read what it asks for, there is none, and the verdict stands. What `needs` can't be
-/// read or parsed is an error (exit 2).
+/// read or parsed is an error (exit 2), and so is a verdict that can't tell, with one line each on stderr.
 fn gate_cmd(
     needs: Option<PathBuf>,
     event: Option<String>,
@@ -524,7 +528,14 @@ fn gate_cmd(
             println!("{error}");
         }
     }
-    Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
+    for line in &verdict.unknown {
+        eprintln!("ci-verdict gate: {}", escaped(line));
+    }
+    Ok(match verdict.state {
+        gate::State::Green => ExitCode::SUCCESS,
+        gate::State::Red => ExitCode::from(1),
+        gate::State::CantTell => ExitCode::from(2),
+    })
 }
 
 /// Appends `text` to the summary file `dest` names, or prints it when there is none: the script's destination rule.
@@ -571,14 +582,15 @@ fn gate_range(
             range += &format!("- `{}` {}\n", escaped(&gate::short(commit)), escaped(subject));
         }
     }
-    if !verdict.green && prev_state == "green" {
+    let red = verdict.state == gate::State::Red;
+    if red && prev_state == "green" {
         range += "\nMain turned red in this range. Bisect one job at one commit:\n\n```bash\n";
         for job in &verdict.failed {
             range += &format!("gh workflow run {} -f job={} -f ref=<full sha>\n", escaped(workflow), escaped(job));
         }
         range += "```\n";
     }
-    let error = (!verdict.green).then(|| {
+    let error = red.then(|| {
         let stem = workflow.strip_suffix(".yml").unwrap_or(workflow);
         format!(
             "::error title=main is red::{} red at {}; {} merge(s) since {} ({prev_state}). Failed: {}",
