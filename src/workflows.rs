@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::bail;
-use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr::{LoadableYamlNode, Scalar, ScalarStyle, Yaml, YamlLoader};
 
 /// The problem with an `--outside` entry naming a job `file` doesn't have.
 pub(crate) fn outside_problem(file: &str, job: &str) -> String {
@@ -30,10 +30,11 @@ pub(crate) struct Judged {
 /// A job of a workflow, with the fields it was written with.
 struct Job<'a> {
     id: String,
-    /// The check it posts: its `name:` if set, else its id.
+    /// The check it posts as written: its `name:` if set, else its id.
     check: String,
-    /// Whether `check` is the name GitHub gives it: not with an expression, a matrix or a `uses:`.
-    named: bool,
+    /// The checks GitHub names it by: `check`, or one for each job of its matrix. `None` when only
+    /// GitHub knows them: a name with an expression, a matrix this can't expand, or a `uses:`.
+    checks: Option<Vec<String>>,
     fields: Vec<(&'a Yaml<'a>, &'a Yaml<'a>)>,
 }
 
@@ -75,19 +76,27 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
                 bail!("{file}: job {id} has nothing under it, so it can't be read");
             }
             let fields = entries_of(file, job_node, &format!("job {id}"))?;
-            let why = unknown_name(file, &id, &fields)?;
-            let named = why.is_none();
-            if let Some(why) = why {
-                unknown.push(format!("{file} job {id} ({why})"));
-            }
-            let check = match field(&fields, "name") {
-                None => id.clone(),
-                Some(name) => match scalar_text(file, name, &format!("job {id}'s name"))? {
-                    Some(name) if !name.is_empty() => name,
-                    _ => id.clone(),
-                },
+            let name = match field(&fields, "name") {
+                None => None,
+                Some(name) => scalar_text(file, name, &format!("job {id}'s name"))?.filter(|name| !name.is_empty()),
             };
-            jobs.push(Job { id, check, named, fields });
+            let check = name.clone().unwrap_or_else(|| id.clone());
+            jobs.push(Job { id, check, checks: None, fields });
+        }
+    }
+    // A matrix's values are read again as written, and only when a job has a strategy.
+    let raw = if jobs.iter().any(|job| field(&job.fields, "strategy").is_some_and(|node| !is_null(node))) {
+        Some(load_as_written(text))
+    } else {
+        None
+    };
+    for job in &mut jobs {
+        match checks_of(file, job, raw.as_ref()) {
+            Ok(checks) => job.checks = Some(checks),
+            Err(why) => {
+                unknown.push(format!("{file} job {} ({why})", job.id));
+                job.checks = None;
+            }
         }
     }
     let job_ids: BTreeSet<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
@@ -104,14 +113,19 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     let mut posting: Option<&str> = None;
     let mut posted: BTreeSet<String> = BTreeSet::new();
     for job in &jobs {
-        if !required_names.contains(&job.check.as_str()) {
-            continue;
+        // A job whose checks only GitHub knows is still judged by the name it is written with, but
+        // never counts as posting it.
+        let checks: &[String] = job.checks.as_deref().unwrap_or(std::slice::from_ref(&job.check));
+        for check in checks {
+            if !required_names.contains(&check.as_str()) {
+                continue;
+            }
+            posting.get_or_insert(check.as_str());
+            if job.checks.is_some() {
+                posted.insert(check.clone());
+            }
+            found.extend(job_problems(file, job, check, &jobs, &job_ids, &outside_set)?);
         }
-        posting.get_or_insert(job.check.as_str());
-        if job.named {
-            posted.insert(job.check.clone());
-        }
-        found.extend(job_problems(file, job, &jobs, &job_ids, &outside_set)?);
     }
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -127,27 +141,495 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     Ok(Judged { problems: found, posted, unknown })
 }
 
-/// Why the checks job `id` posts aren't named by its `name:` or id as written, or `None` when they
-/// are. A name with an expression is known only when the job runs; a matrix adds its values to the
-/// name of each of its checks; a job that calls a reusable workflow posts one check for each job
-/// there, named `<this job> / <that job>`.
-fn unknown_name(file: &str, id: &str, fields: &[(&Yaml<'_>, &Yaml<'_>)]) -> anyhow::Result<Option<String>> {
-    if let Some(node) = field(fields, "name")
-        && scalar_text(file, node, &format!("job {id}'s name"))?.is_some_and(|name| name.contains("${{"))
-    {
-        return Ok(Some("its name is an expression".to_owned()));
+/// The checks `job` posts, by the names GitHub gives them, or why only GitHub knows them. A job
+/// that calls a reusable workflow posts one check for each job there, named `<this job> / <that
+/// job>`. A matrix makes one job of each of its combinations, named by its `name:` with
+/// `${{ matrix.<key> }}` put in, or else by its `name:` or id with the combination's values after it:
+/// `test (Linux, 1)`. Any other expression in the name is known only when the job runs. `written`
+/// is the workflow read again with its values as written, for a job with a strategy.
+fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<Vec<Yaml<'_>>, String>>) -> Result<Vec<String>, String> {
+    if field(&job.fields, "uses").is_some() {
+        return Err("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned());
     }
-    if let Some(node) = field(fields, "strategy").filter(|node| !is_null(node)) {
+    if let Some(node) = field(&job.fields, "strategy").filter(|node| !is_null(node)) {
         // A strategy that can't be read as a mapping without a matrix may well have one.
         let matrix = entries_of(file, node, "a strategy").map_or(true, |entries| field(&entries, "matrix").is_some());
         if matrix {
-            return Ok(Some("a matrix adds its values to the names of its checks".to_owned()));
+            let combos = written
+                .ok_or_else(|| "it wasn't read as written".to_owned())
+                .and_then(|written| written.as_ref().map_err(Clone::clone))
+                .and_then(|docs| written_matrix(docs, &job.id))
+                .and_then(expand)
+                .map_err(|why| format!("its matrix can't be expanded here: {why}"))?;
+            return matrix_names(&job.check, &combos);
         }
     }
-    if field(fields, "uses").is_some() {
-        return Ok(Some("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned()));
+    if job.check.contains("${{") {
+        return Err("its name is an expression".to_owned());
     }
-    Ok(None)
+    Ok(vec![job.check.clone()])
+}
+
+/// The most jobs GitHub makes of one matrix: more, and the run fails. It is also the most `include`
+/// and `exclude` entries read here.
+const MATRIX_JOBS: usize = 256;
+
+/// The most characters GitHub keeps of a matrix job's name: it cuts a longer one.
+const NAME_CHARS: usize = 100;
+
+/// A value of a matrix as GitHub reads it.
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Str(String),
+    /// A whole number GitHub prints as these digits.
+    Int(i64),
+    Bool(bool),
+}
+
+impl Value {
+    /// The value as GitHub writes it into a name.
+    fn text(&self) -> String {
+        match self {
+            Value::Str(s) => s.clone(),
+            Value::Int(i) => i.to_string(),
+            Value::Bool(b) => b.to_string(),
+        }
+    }
+
+    /// Whether `self == other` in GitHub's expressions, which compare strings without case and
+    /// convert values of different types to numbers. What this can't tell is an error.
+    fn equals(&self, other: &Value) -> Result<bool, String> {
+        match (self, other) {
+            (Value::Str(a), Value::Str(b)) if a == b => Ok(true),
+            (Value::Str(a), Value::Str(b)) if a.is_ascii() && b.is_ascii() => Ok(a.eq_ignore_ascii_case(b)),
+            (Value::Str(a), Value::Str(b)) => Err(format!("it compares {a:?} with {b:?}, which GitHub compares without case")),
+            (Value::Int(a), Value::Int(b)) => Ok(a == b),
+            (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+            (a, b) => Err(format!("it compares {} with {}, values of different types", a.text(), b.text())),
+        }
+    }
+}
+
+/// `text` loaded again with each scalar left as written.
+fn load_as_written(text: &str) -> Result<Vec<Yaml<'_>>, String> {
+    let mut loader: YamlLoader<'_, Yaml<'_>> = YamlLoader::default();
+    loader.early_parse(false);
+    saphyr_parser::Parser::new_from_str(text).load(&mut loader, true).map_err(|e| e.to_string())?;
+    if let Some(e) = loader.error() {
+        return Err(e.to_string());
+    }
+    Ok(loader.into_documents())
+}
+
+/// The matrix of job `id`, in `docs` as written.
+fn written_matrix<'a>(docs: &'a [Yaml<'a>], id: &str) -> Result<&'a Yaml<'a>, String> {
+    let [doc] = docs else {
+        return Err("it isn't one YAML document".to_owned());
+    };
+    let jobs = written_field(doc, "jobs", "the workflow")?;
+    let job = written_field(jobs, id, "jobs")?;
+    let strategy = written_field(job, "strategy", "the job")?;
+    written_field(strategy, "matrix", "its strategy")
+}
+
+/// The value under `key` in the mapping `node` as written. A merge key, which GitHub doesn't read
+/// as one, is refused.
+fn written_field<'a>(node: &'a Yaml<'a>, key: &str, what: &str) -> Result<&'a Yaml<'a>, String> {
+    let mapping = match node {
+        Yaml::Mapping(mapping) => mapping,
+        Yaml::Representation(text, ..) if text.contains("${{") => return Err(format!("{what} is an expression")),
+        _ => return Err(format!("{what} isn't a mapping")),
+    };
+    let mut found = None;
+    for (k, value) in mapping {
+        if let Yaml::Representation(text, style, _) = k {
+            if *style == ScalarStyle::Plain && text == "<<" {
+                return Err(format!("{what} has a merge key"));
+            }
+            if text == key {
+                found = Some(value);
+            }
+        }
+    }
+    found.ok_or_else(|| format!("{what} has no {key} as written"))
+}
+
+/// The entries of a mapping of a matrix as GitHub reads them: each key a string, and no key twice
+/// without regard to case. `what` names the mapping.
+fn matrix_entries<'a>(node: &'a Yaml<'a>, what: &str) -> Result<Vec<(String, &'a Yaml<'a>)>, String> {
+    let mapping = match node {
+        Yaml::Mapping(mapping) => mapping,
+        Yaml::Representation(text, ..) if text.contains("${{") => return Err(format!("{what} is an expression")),
+        _ => return Err(format!("{what} isn't a mapping")),
+    };
+    let (mut entries, mut seen): (Vec<(String, &Yaml<'_>)>, BTreeSet<String>) = (Vec::new(), BTreeSet::new());
+    for (k, value) in mapping {
+        if matches!(k, Yaml::Representation(text, ScalarStyle::Plain, None) if text == "<<") {
+            return Err(format!("{what} has a merge key"));
+        }
+        let key = match matrix_value(k, &format!("a key of {what}"))? {
+            Value::Str(key) if key.is_ascii() => key,
+            other => return Err(format!("{what} has the key {}, which isn't a name in ASCII", other.text())),
+        };
+        if !seen.insert(key.to_ascii_lowercase()) {
+            return Err(format!("{what} has the key {key} twice, as GitHub reads keys without case"));
+        }
+        entries.push((key, value));
+    }
+    Ok(entries)
+}
+
+/// The items of the list `node` as written.
+fn matrix_list<'a>(node: &'a Yaml<'a>, what: &str) -> Result<&'a [Yaml<'a>], String> {
+    match node {
+        Yaml::Sequence(items) => Ok(items),
+        Yaml::Representation(text, ..) if text.contains("${{") => Err(format!("{what} is an expression")),
+        _ => Err(format!("{what} isn't a list")),
+    }
+}
+
+/// A scalar as written, read as GitHub's YAML reads it: quoted, a string; plain, YAML 1.2's core
+/// schema. A null, a fraction, a number GitHub wouldn't print as its digits, a tag, an expression
+/// or a list or mapping is an error.
+fn matrix_value(node: &Yaml<'_>, what: &str) -> Result<Value, String> {
+    let Yaml::Representation(text, style, tag) = node else {
+        return Err(format!("{what} is a list or a mapping"));
+    };
+    if tag.is_some() {
+        return Err(format!("{what} has a tag"));
+    }
+    if text.contains("${{") {
+        return Err(format!("{what} is an expression"));
+    }
+    if *style != ScalarStyle::Plain {
+        return Ok(Value::Str(text.clone().into_owned()));
+    }
+    match text.as_ref() {
+        "" | "~" | "null" | "Null" | "NULL" => return Err(format!("{what} is null")),
+        "true" | "True" | "TRUE" => return Ok(Value::Bool(true)),
+        "false" | "False" | "FALSE" => return Ok(Value::Bool(false)),
+        _ => {}
+    }
+    match whole_number(text) {
+        Whole::Is(i) => Ok(Value::Int(i)),
+        Whole::No if !is_fraction(text) => Ok(Value::Str(text.clone().into_owned())),
+        Whole::No | Whole::Unsure => Err(format!("{what} is the number {text}, which GitHub may print another way")),
+    }
+}
+
+/// What a plain scalar is as a whole number of GitHub's YAML.
+enum Whole {
+    /// Not one.
+    No,
+    /// One GitHub prints as these digits.
+    Is(i64),
+    /// One GitHub prints as other than its digits (`-0`, more than 15 digits), or wraps (hex or
+    /// octal past 32 bits).
+    Unsure,
+}
+
+/// `text` as a whole number of GitHub's YAML: decimal with a sign, `0x` hex or `0o` octal.
+fn whole_number(text: &str) -> Whole {
+    let digits = |s: &str, radix: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
+    let small = |s: &str, radix: u32| match i64::from_str_radix(s, radix) {
+        Ok(i) if i <= i64::from(i32::MAX) => Whole::Is(i),
+        _ => Whole::Unsure,
+    };
+    if let Some(hex) = text.strip_prefix("0x").filter(|s| digits(s, 16)) {
+        return small(hex, 16);
+    }
+    if let Some(octal) = text.strip_prefix("0o").filter(|s| digits(s, 8)) {
+        return small(octal, 8);
+    }
+    let (negative, body) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if !digits(body, 10) {
+        return Whole::No;
+    }
+    let body = body.trim_start_matches('0');
+    if body.len() > 15 || (negative && body.is_empty()) {
+        return Whole::Unsure;
+    }
+    match if body.is_empty() { Ok(0) } else { body.parse::<i64>() } {
+        Ok(value) => Whole::Is(if negative { -value } else { value }),
+        Err(_) => Whole::Unsure,
+    }
+}
+
+/// Whether GitHub's YAML reads the plain `text` as a number that isn't whole: `.inf`, `.nan`, or
+/// `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`.
+fn is_fraction(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(text, ".nan" | ".NaN" | ".NAN") {
+        return true;
+    }
+    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let whole = digits(unsigned);
+    let rest = &unsigned[whole..];
+    let (fraction, rest) = match rest.strip_prefix('.') {
+        Some(after) => {
+            let n = digits(after);
+            (n, &after[n..])
+        }
+        None => (0, rest),
+    };
+    if whole == 0 && fraction == 0 {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    rest.strip_prefix(['e', 'E'])
+        .map(|exp| exp.strip_prefix(['-', '+']).unwrap_or(exp))
+        .is_some_and(|exp| digits(exp) > 0 && digits(exp) == exp.len())
+}
+
+/// The most values compared and copied to expand one matrix: past it, a matrix is too costly to
+/// expand here. GitHub's own limit of 256 jobs, each with a few lists, needs far fewer.
+const MATRIX_STEPS: usize = 1 << 18;
+
+/// One job of a matrix.
+enum Combo {
+    /// A combination of the lists: the index of its value in each list, and the `include` entries
+    /// that add values to it, in order (a later one's value wins).
+    Of { values: Vec<usize>, added: Vec<usize> },
+    /// The `include` entry that matched no combination, as a job of its own.
+    Own(usize),
+}
+
+/// An `include` entry: the values that pick the combinations it adds to, as an index of a list
+/// and a value, and every value it has, as written.
+struct Include {
+    filter: Filter,
+    entries: Vec<(String, Value)>,
+    /// Where each key of `entries` is, by the key in lower case.
+    keys: BTreeMap<String, usize>,
+}
+
+/// Values that pick combinations of a matrix: the index of a list, and a value of it.
+type Filter = Vec<(usize, Value)>;
+
+impl Include {
+    /// The value of `key`, in lower case: GitHub looks keys up without case.
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.keys.get(key).map(|i| &self.entries[*i].1)
+    }
+}
+
+/// The jobs a matrix makes.
+struct Matrix {
+    /// Each list, by key, with its values.
+    vectors: Vec<(String, Vec<Value>)>,
+    /// Where each list is, by its key in lower case.
+    lists: BTreeMap<String, usize>,
+    includes: Vec<Include>,
+    combos: Vec<Combo>,
+}
+
+impl Matrix {
+    /// The values GitHub names `combo` by, in order: one of each list, or all of an `include`
+    /// entry that is a job of its own, with the values that pick a combination first.
+    fn named(&self, combo: &Combo) -> Vec<&Value> {
+        match combo {
+            Combo::Of { values, .. } => self.vectors.iter().zip(values).map(|((_, list), i)| &list[*i]).collect(),
+            Combo::Own(entry) => {
+                let entry = &self.includes[*entry];
+                let (picked, added): (Vec<_>, Vec<_>) =
+                    entry.entries.iter().partition(|(key, _)| self.list(&key.to_ascii_lowercase()).is_some());
+                picked.into_iter().chain(added).map(|(_, value)| value).collect()
+            }
+        }
+    }
+
+    /// The index of the list `key`, in lower case: GitHub looks keys up without case.
+    fn list(&self, key: &str) -> Option<usize> {
+        self.lists.get(key).copied()
+    }
+
+    /// The value of `key`, in lower case, in `combo`.
+    fn value(&self, combo: &Combo, key: &str) -> Option<&Value> {
+        match combo {
+            Combo::Of { values, added } => match self.list(key) {
+                Some(list) => Some(&self.vectors[list].1[values[list]]),
+                None => added.iter().rev().find_map(|entry| self.includes[*entry].value(key)),
+            },
+            Combo::Own(entry) => self.includes[*entry].value(key),
+        }
+    }
+}
+
+/// Whether the combination `values` of `vectors` has each value of `filter`.
+fn picks(vectors: &[(String, Vec<Value>)], filter: &Filter, values: &[usize]) -> Result<bool, String> {
+    for (list, want) in filter {
+        if !vectors[*list].1[values[*list]].equals(want)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The jobs a matrix makes, as GitHub's runner builds them: every combination of its lists' values,
+/// less those an `exclude` entry matches, each with the values of the `include` entries that match
+/// it; then each `include` entry that matched none, as a job of its own.
+fn expand(matrix: &Yaml<'_>) -> Result<Matrix, String> {
+    let mut vectors: Vec<(String, Vec<Value>)> = Vec::new();
+    let (mut include, mut exclude): (&[Yaml<'_>], &[Yaml<'_>]) = (&[], &[]);
+    for (key, node) in matrix_entries(matrix, "the matrix")? {
+        match key.as_str() {
+            "include" => include = matrix_list(node, "its include")?,
+            "exclude" => exclude = matrix_list(node, "its exclude")?,
+            _ => {
+                let mut values = Vec::new();
+                for item in matrix_list(node, &format!("its {key}"))? {
+                    values.push(matrix_value(item, &format!("a value of {key}"))?);
+                }
+                if values.is_empty() {
+                    return Err(format!("its {key} has no values"));
+                }
+                vectors.push((key, values));
+            }
+        }
+    }
+    if vectors.is_empty() && include.is_empty() {
+        return Err("it has no values".to_owned());
+    }
+    if include.len() > MATRIX_JOBS || exclude.len() > MATRIX_JOBS {
+        return Err(format!("it has more than {MATRIX_JOBS} include or exclude entries"));
+    }
+    let mut product = usize::from(!vectors.is_empty());
+    for (_, values) in &vectors {
+        product = product.saturating_mul(values.len());
+    }
+    if product > MATRIX_JOBS {
+        return Err(format!("it makes more than {MATRIX_JOBS} jobs, GitHub's limit"));
+    }
+    let lists: BTreeMap<String, usize> = vectors.iter().enumerate().map(|(i, (key, _))| (key.to_ascii_lowercase(), i)).collect();
+    let (excludes, includes) = filters(&lists, exclude, include)?;
+    let compared: usize = excludes.iter().map(Vec::len).chain(includes.iter().map(|entry| entry.filter.len())).sum();
+    if product.saturating_mul(vectors.len().saturating_add(compared).saturating_add(includes.len())) > MATRIX_STEPS {
+        return Err(format!("it takes more than {MATRIX_STEPS} steps to expand"));
+    }
+
+    let mut combos: Vec<Combo> = Vec::new();
+    let mut used = vec![false; includes.len()];
+    'combos: for index in 0..product {
+        let mut values = Vec::with_capacity(vectors.len());
+        let mut block = product;
+        for (_, list) in &vectors {
+            block /= list.len();
+            values.push((index / block) % list.len());
+        }
+        for filter in &excludes {
+            if picks(&vectors, filter, &values)? {
+                continue 'combos;
+            }
+        }
+        let mut added = Vec::new();
+        for (i, (entry, used)) in includes.iter().zip(used.iter_mut()).enumerate() {
+            if picks(&vectors, &entry.filter, &values)? {
+                *used = true;
+                added.push(i);
+            }
+        }
+        combos.push(Combo::Of { values, added });
+    }
+    combos.extend(used.iter().enumerate().filter(|(_, used)| !**used).map(|(i, _)| Combo::Own(i)));
+    if combos.len() > MATRIX_JOBS {
+        return Err(format!("it makes more than {MATRIX_JOBS} jobs, GitHub's limit"));
+    }
+    Ok(Matrix { vectors, lists, includes, combos })
+}
+
+/// The `exclude` and `include` entries of a matrix whose lists are `lists` (by key in lower case),
+/// read.
+fn filters(lists: &BTreeMap<String, usize>, exclude: &[Yaml<'_>], include: &[Yaml<'_>]) -> Result<(Vec<Filter>, Vec<Include>), String> {
+    let list = |key: &str| lists.get(&key.to_ascii_lowercase()).copied();
+    let mut excludes = Vec::new();
+    for item in exclude {
+        let mut filter = Vec::new();
+        for (key, node) in matrix_entries(item, "an exclude entry")? {
+            let index = list(&key).ok_or_else(|| format!("an exclude entry names {key}, which isn't one of its lists"))?;
+            filter.push((index, matrix_value(node, "a value of an exclude entry")?));
+        }
+        if filter.is_empty() {
+            return Err("an exclude entry is empty".to_owned());
+        }
+        excludes.push(filter);
+    }
+    let mut includes = Vec::new();
+    for item in include {
+        let mut entry = Include { filter: Vec::new(), entries: Vec::new(), keys: BTreeMap::new() };
+        for (key, node) in matrix_entries(item, "an include entry")? {
+            let value = matrix_value(node, "a value of an include entry")?;
+            if let Some(index) = list(&key) {
+                entry.filter.push((index, value.clone()));
+            }
+            entry.keys.insert(key.to_ascii_lowercase(), entry.entries.len());
+            entry.entries.push((key, value));
+        }
+        if entry.entries.is_empty() {
+            return Err("an include entry is empty".to_owned());
+        }
+        includes.push(entry);
+    }
+    Ok((excludes, includes))
+}
+
+/// The check each job of `matrix` posts, for a job whose check is `check` as written, without one
+/// twice.
+fn matrix_names(check: &str, matrix: &Matrix) -> Result<Vec<String>, String> {
+    if check.matches("${{").count() > NAME_CHARS {
+        return Err(format!("its name has more than {NAME_CHARS} expressions"));
+    }
+    let mut names: Vec<String> = Vec::new();
+    for combo in &matrix.combos {
+        let name = if check.contains("${{") {
+            let name = put_in(check, matrix, combo)?;
+            if name.is_empty() || name.trim() != name {
+                return Err(format!("its name is {name:?} for one of its jobs, which GitHub may change"));
+            }
+            name
+        } else {
+            let values: Vec<String> = matrix.named(combo).iter().map(|value| value.text()).filter(|text| !text.is_empty()).collect();
+            if values.is_empty() { check.to_owned() } else { format!("{check} ({})", values.join(", ")) }
+        };
+        if name.encode_utf16().count() > NAME_CHARS {
+            return Err(format!("the name of one of its jobs is longer than {NAME_CHARS} characters, which GitHub cuts"));
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// `template` with each `${{ matrix.<key> }}` replaced by the value of `combo`. Any other
+/// expression is an error.
+fn put_in(template: &str, matrix: &Matrix, combo: &Combo) -> Result<String, String> {
+    let (mut out, mut rest) = (String::new(), template);
+    while let Some(start) = rest.find("${{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 3..];
+        let end = after.find("}}").ok_or_else(|| "its name has a `${{` without `}}`".to_owned())?;
+        let expression = after[..end].trim();
+        let key = expression
+            .strip_prefix("matrix.")
+            .filter(|key| {
+                key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+            .ok_or_else(|| format!("its name has the expression `{expression}`, which isn't one matrix value"))?;
+        let value = matrix
+            .value(combo, &key.to_ascii_lowercase())
+            .ok_or_else(|| format!("its name has matrix.{key}, which one of its jobs doesn't have"))?;
+        out.push_str(&value.text());
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// The jobs of a workflow that an edit from `old` to `new` is an input of: a job whose parsed mapping
@@ -330,11 +812,12 @@ fn canonical(node: &Yaml<'_>) -> Option<String> {
     }
 }
 
-/// The problems with one job that posts a required check: its `if:`, its `continue-on-error:`, and
+/// The problems with one job that posts the required check `check`: its `if:`, its `continue-on-error:`, and
 /// the jobs it does or doesn't need.
 fn job_problems(
     file: &str,
     job: &Job<'_>,
+    check: &str,
     jobs: &[Job<'_>],
     job_ids: &BTreeSet<&str>,
     outside_set: &BTreeSet<&str>,
@@ -355,18 +838,18 @@ fn job_problems(
                 Some(cond) if always(&cond) => {}
                 Some(cond) => found.push(format!(
                     "{file}: job {} posts the required check {} and needs other jobs, but its if: is {cond}: a failed need would skip it, and a skipped check counts as passing. Make it `if: always()`",
-                    job.id, job.check
+                    job.id, check
                 )),
                 None => found.push(format!(
                     "{file}: job {} posts the required check {} and needs other jobs, but its if: is missing: a failed need would skip it, and a skipped check counts as passing. Make it `if: always()`",
-                    job.id, job.check
+                    job.id, check
                 )),
             }
     } else if let Some(node) = if_node {
         let shown = scalar_text(file, node, &format!("job {}'s if", job.id))?.unwrap_or_default();
         found.push(format!(
             "{file}: job {} posts the required check {}, but its if: ({shown}) can skip it, and a skipped check counts as passing",
-            job.id, job.check
+            job.id, check
         ));
     }
     if let Some(node) = field(&job.fields, "continue-on-error") {
@@ -379,7 +862,7 @@ fn job_problems(
             let shown = scalar_text(file, node, &format!("job {}'s continue-on-error", job.id))?.unwrap_or_else(|| "(empty)".to_owned());
             found.push(format!(
                 "{file}: job {} posts the required check {} with continue-on-error: {shown}: its failure wouldn't fail the run",
-                job.id, job.check
+                job.id, check
             ));
         }
     }
@@ -387,12 +870,12 @@ fn job_problems(
         if need == &job.id {
             found.push(format!(
                 "{file}: job {} posts the required check {} but needs itself, so the run never starts and the check never comes",
-                job.id, job.check
+                job.id, check
             ));
         } else if !job_ids.contains(need.as_str()) {
             found.push(format!(
                     "{file}: job {} posts the required check {} but needs {need}, which isn't a job of this workflow, so the run never starts and the check never comes",
-                    job.id, job.check
+                    job.id, check
                 ));
         }
     }
@@ -400,7 +883,7 @@ fn job_problems(
         if other.id != job.id && !needs.contains(&other.id) && !outside_set.contains(other.id.as_str()) {
             found.push(format!(
                     "{file}: job {} posts the required check {} but doesn't need {}: its failure wouldn't turn the check red. Add it to needs:, or to --outside {file}:{} with a reason",
-                    job.id, job.check, other.id, other.id
+                    job.id, check, other.id, other.id
                 ));
         }
     }
@@ -872,8 +1355,12 @@ jobs:
         for (job, why) in [
             ("    name: ${{ matrix.os }} / test\n", "its name is an expression"),
             ("    name: test ${{ inputs.x }}\n", "its name is an expression"),
-            ("    strategy:\n      matrix:\n        os: [Linux]\n", "a matrix adds its values"),
-            ("    strategy: ${{ fromJSON(needs.x.outputs.s) }}\n", "a matrix adds its values"),
+            ("    strategy: ${{ fromJSON(needs.x.outputs.s) }}\n", "its matrix can't be expanded here: its strategy is an expression"),
+            (
+                "    strategy:\n      matrix: ${{ fromJSON(needs.x.outputs.m) }}\n",
+                "its matrix can't be expanded here: the matrix is an expression",
+            ),
+            ("    name: ${{ inputs.x }}\n    strategy:\n      matrix:\n        os: [a]\n", "`inputs.x`, which isn't one matrix value"),
             ("    uses: ./.github/workflows/called.yml\n", "calls a reusable workflow"),
             ("    uses: other/repo/.github/workflows/w.yml@v1\n", "calls a reusable workflow"),
         ] {
@@ -882,12 +1369,236 @@ jobs:
             assert_eq!(judged.unknown.len(), 1, "{text}");
             assert!(judged.unknown[0].starts_with("w.yml job test (") && judged.unknown[0].contains(why), "{:?}", judged.unknown);
         }
-        // A strategy without a matrix, and a plain name, leave the name as written.
-        for job in ["    strategy:\n      fail-fast: false\n", "    name: Test\n", ""] {
+        // A strategy without a matrix, a matrix that can be expanded, and a plain name.
+        for job in
+            ["    strategy:\n      fail-fast: false\n", "    strategy:\n      matrix:\n        os: [Linux]\n", "    name: Test\n", ""]
+        {
             let text = format!("on: [pull_request, merge_group]\njobs:\n  test:\n{job}    runs-on: x\n");
             let judged = problems("w.yml", &text, &["ci".to_owned()], &[]).expect("a workflow that can be read");
             assert_eq!(judged.unknown, Vec::<String>::new(), "{text}");
         }
+    }
+
+    /// The checks job `test`, written as `job`, posts, or why only GitHub knows them.
+    fn checks(job: &str) -> Result<Vec<String>, String> {
+        let text = format!("on: [pull_request, merge_group]\njobs:\n  test:\n{job}    runs-on: x\n");
+        let docs = Yaml::load_from_str(&text).expect("YAML");
+        let top = entries_of("w.yml", &docs[0], "the workflow").expect("a mapping");
+        let jobs = entries_of("w.yml", field(&top, "jobs").expect("jobs"), "jobs").expect("jobs");
+        let fields = entries_of("w.yml", jobs[0].1, "job test").expect("a job");
+        let check = field(&fields, "name").map_or_else(|| "test".to_owned(), |name| scalar_text("w.yml", name, "").unwrap().unwrap());
+        checks_of("w.yml", &Job { id: "test".to_owned(), check, checks: None, fields }, Some(&load_as_written(&text)))
+    }
+
+    fn matrix(matrix: &str) -> Result<Vec<String>, String> {
+        checks(&format!("    strategy:\n      matrix:\n{matrix}"))
+    }
+
+    #[expect(clippy::unnecessary_wraps, reason = "the comparisons are against a Result")]
+    fn names(names: &[&str]) -> Result<Vec<String>, String> {
+        Ok(names.iter().map(|n| (*n).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_matrix_names_each_job_by_its_values() {
+        // The default name: the id or `name:`, with the values of each list in order.
+        assert_eq!(matrix("        os: [Linux]\n"), names(&["test (Linux)"]));
+        assert_eq!(matrix("        os: [a, b]\n        v: [1, 2]\n"), names(&["test (a, 1)", "test (a, 2)", "test (b, 1)", "test (b, 2)"]));
+        assert_eq!(checks("    name: Test\n    strategy:\n      matrix:\n        os: [a]\n"), names(&["Test (a)"]));
+        // A name with `${{ matrix.<key> }}`, without regard to the key's case, gets nothing after it.
+        assert_eq!(
+            checks("    name: ${{ matrix.os }} / test\n    strategy:\n      matrix:\n        os: [Linux]\n"),
+            names(&["Linux / test"])
+        );
+        assert_eq!(
+            checks("    name: ${{matrix.OS}}-${{ matrix.v }}\n    strategy:\n      matrix:\n        os: [a, b]\n        v: [1]\n"),
+            names(&["a-1", "b-1"])
+        );
+        // The same name twice is one check.
+        assert_eq!(
+            checks("    name: t ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [a]\n        v: [1, 2]\n"),
+            names(&["t a"])
+        );
+        // A strategy without a matrix leaves the name alone; so does a matrix whose only value is empty.
+        assert_eq!(checks("    strategy:\n      fail-fast: false\n"), names(&["test"]));
+        assert_eq!(matrix("        os: ['']\n"), names(&["test"]));
+        assert_eq!(matrix("        os: ['', a]\n"), names(&["test", "test (a)"]));
+    }
+
+    #[test]
+    fn a_matrix_value_is_named_as_github_reads_it() {
+        // Plain values by YAML 1.2's core schema, as GitHub reads them; quoted ones as written.
+        assert_eq!(
+            matrix("        v: [14, +7, 007, 0x10, 0o17, true, FALSE, '3.10', \"-0\", 18.x, 0X1F, ubuntu-24.04]\n"),
+            names(&[
+                "test (14)",
+                "test (7)",
+                "test (7)",
+                "test (16)",
+                "test (15)",
+                "test (true)",
+                "test (false)",
+                "test (3.10)",
+                "test (-0)",
+                "test (18.x)",
+                "test (0X1F)",
+                "test (ubuntu-24.04)"
+            ])
+            .map(|mut all| {
+                all.dedup();
+                all
+            })
+        );
+        // Values GitHub prints another way, or that aren't one value, can't be named.
+        for (values, why) in [
+            ("[3.10]", "the number 3.10"),
+            ("[-0]", "the number -0"),
+            ("[1e3]", "the number 1e3"),
+            ("[.inf]", "the number .inf"),
+            ("[1234567890123456]", "the number 1234567890123456"),
+            ("[0x80000000]", "the number 0x80000000"),
+            ("[~]", "is null"),
+            ("[null]", "is null"),
+            ("[!!str x]", "has a tag"),
+            ("[{version: 14}]", "a list or a mapping"),
+            ("[[a]]", "a list or a mapping"),
+            ("['${{ inputs.x }}']", "is an expression"),
+            ("${{ fromJSON(inputs.x) }}", "its os is an expression"),
+            ("a", "its os isn't a list"),
+            ("[]", "its os has no values"),
+        ] {
+            let found = matrix(&format!("        os: {values}\n"));
+            assert!(
+                found.as_ref().is_err_and(|e| e.starts_with("its matrix can't be expanded here: ") && e.contains(why)),
+                "{values}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn include_and_exclude_are_applied_as_github_applies_them() {
+        // GitHub's own example: an entry adds to each job it doesn't overwrite a list's value of,
+        // and one that fits none is a job of its own. Values an entry adds aren't in the name.
+        let fruit = "        fruit: [apple, pear]\n        animal: [cat, dog]\n        include:\n          - color: green\n          - color: pink\n            animal: cat\n          - fruit: apple\n            shape: circle\n          - fruit: banana\n          - fruit: banana\n            animal: cat\n";
+        assert_eq!(
+            matrix(fruit),
+            names(&[
+                "test (apple, cat)",
+                "test (apple, dog)",
+                "test (pear, cat)",
+                "test (pear, dog)",
+                "test (banana)",
+                "test (banana, cat)"
+            ])
+        );
+        // An entry of its own is named by all its values, those of the lists first.
+        assert_eq!(
+            matrix("        os: [a]\n        include:\n          - npm: 6\n            os: b\n"),
+            names(&["test (a)", "test (b, 6)"])
+        );
+        // Only include entries: one job each.
+        assert_eq!(
+            matrix("        include:\n          - site: production\n          - site: staging\n            dc: b\n"),
+            names(&["test (production)", "test (staging, b)"])
+        );
+        // A partial exclude, and an include that adds an excluded job back.
+        let excluded = "        os: [a, b]\n        v: [1, 2]\n        exclude:\n          - os: a\n";
+        assert_eq!(matrix(excluded), names(&["test (b, 1)", "test (b, 2)"]));
+        assert_eq!(
+            matrix(&format!("{excluded}        include:\n          - os: a\n            v: 1\n")),
+            names(&["test (b, 1)", "test (b, 2)", "test (a, 1)"])
+        );
+        // Strings compare without case: `Linux` takes the entry, and no job is added.
+        assert_eq!(matrix("        os: [Linux]\n        include:\n          - os: linux\n            x: 1\n"), names(&["test (Linux)"]));
+        // A value an entry adds can be put in the name; a later entry's value wins.
+        let added = "    name: ${{ matrix.os }} ${{ matrix.npm }}\n    strategy:\n      matrix:\n        os: [a, b]\n        include:\n          - npm: 6\n          - os: b\n            npm: 7\n";
+        assert_eq!(checks(added), names(&["a 6", "b 7"]));
+    }
+
+    #[test]
+    fn a_matrix_that_cannot_be_expanded_exactly_is_unknown() {
+        for (job, why) in [
+            // A value only some jobs have, put in the name.
+            (
+                "    name: ${{ matrix.npm }}\n    strategy:\n      matrix:\n        os: [a, b]\n        include:\n          - os: a\n            npm: 6\n",
+                "matrix.npm",
+            ),
+            // Other expressions in the name.
+            ("    name: ${{ matrix['os'] }}\n    strategy:\n      matrix:\n        os: [a]\n", "isn't one matrix value"),
+            ("    name: ${{ github.ref }} ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [a]\n", "isn't one matrix value"),
+            ("    name: ${{ matrix.os\n    strategy:\n      matrix:\n        os: [a]\n", "without `}}`"),
+            ("    name: ' ${{ matrix.os }}'\n    strategy:\n      matrix:\n        os: [a]\n", "which GitHub may change"),
+            // Values of different types, or text outside ASCII, compared.
+            ("    strategy:\n      matrix:\n        os: [1]\n        exclude:\n          - os: '1'\n", "values of different types"),
+            ("    strategy:\n      matrix:\n        os: [é]\n        include:\n          - os: É\n", "without case"),
+            // What GitHub itself refuses.
+            ("    strategy:\n      matrix:\n        os: [a]\n        exclude:\n          - v: 1\n", "isn't one of its lists"),
+            ("    strategy:\n      matrix:\n        os: [a]\n        include:\n          - {}\n", "an include entry is empty"),
+            ("    strategy:\n      matrix:\n        os: [a]\n        OS: [b]\n", "twice"),
+            ("    strategy:\n      matrix:\n        include: []\n", "it has no values"),
+            ("    strategy:\n      matrix:\n        1: [a]\n", "isn't a name"),
+            // A merge key, which GitHub doesn't read as one.
+            ("    strategy:\n      matrix:\n        <<: {os: [a]}\n", "merge key"),
+            ("    strategy:\n      <<: {matrix: {os: [a]}}\n", "merge key"),
+            // A call of a reusable workflow, with a matrix or without.
+            ("    uses: ./.github/workflows/c.yml\n    strategy:\n      matrix:\n        os: [a]\n", "reusable workflow"),
+        ] {
+            let found = checks(job);
+            assert!(found.as_ref().is_err_and(|e| e.contains(why)), "{job}: {found:?}");
+        }
+        // A name GitHub cuts, put together or by default; 100 characters is kept.
+        let long = format!("    name: a${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: ['{}']\n", "x".repeat(100));
+        assert!(checks(&long).is_err_and(|e| e.contains("longer than 100")));
+        assert!(matrix(&format!("        os: ['{}']\n", "x".repeat(94))).is_err_and(|e| e.contains("longer than 100")));
+        assert_eq!(matrix(&format!("        os: ['{}']\n", "x".repeat(93))).map(|n| n[0].len()), Ok(100));
+        let long = format!("    name: ${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: ['{}']\n", "x".repeat(100));
+        assert_eq!(checks(&long).map(|n| n[0].len()), Ok(100));
+    }
+
+    #[test]
+    fn a_matrix_is_limited_as_github_limits_it() {
+        let values = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        // 256 jobs, GitHub's limit, are named; one more is not.
+        assert_eq!(matrix(&format!("        a: [{}]\n        b: [{}]\n", values(16), values(16))).map(|n| n.len()), Ok(256));
+        let over = matrix(&format!("        a: [{}]\n        b: [{}]\n", values(16), values(17)));
+        assert!(over.as_ref().is_err_and(|e| e.contains("more than 256 jobs")), "{over:?}");
+        let over = matrix(&format!("        a: [{}]\n        include:\n          - a: 300\n", values(256)));
+        assert!(over.as_ref().is_err_and(|e| e.contains("more than 256 jobs")), "{over:?}");
+        // A product that would overflow is refused before anything is built.
+        let huge = (0..20).map(|i| format!("        k{i}: [{}]\n", values(1000))).collect::<Vec<_>>().concat();
+        assert!(matrix(&huge).is_err_and(|e| e.contains("more than 256 jobs")));
+        // Entries past the limit are not read.
+        let entries = (0..257).map(|i| format!("          - a: {i}\n")).collect::<Vec<_>>().concat();
+        let over = matrix(&format!("        a: [1]\n        exclude:\n{entries}"));
+        assert!(over.as_ref().is_err_and(|e| e.contains("more than 256 include or exclude")), "{over:?}");
+        // Many lists of one value each: the steps are bounded too.
+        let wide = (0..2000).map(|i| format!("        k{i}: [a]\n")).collect::<Vec<_>>().concat();
+        let entries = (0..200)
+            .map(|_| format!("          - {}\n", (0..2000).map(|i| format!("k{i}: a")).collect::<Vec<_>>().join("\n            ")))
+            .collect::<Vec<_>>()
+            .concat();
+        let over = matrix(&format!("{wide}        include:\n{entries}"));
+        assert!(over.as_ref().is_err_and(|e| e.contains("steps to expand")), "{over:?}");
+    }
+
+    #[test]
+    fn a_matrix_job_is_judged_for_each_required_check_it_posts() {
+        // The workflow of #94: `Linux / test` is posted, and its `if:` can skip it.
+        let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: ${{ matrix.os }} / test\n    if: github.event_name == 'pull_request'\n    strategy:\n      matrix:\n        os: [Linux, macOS]\n    runs-on: x\n";
+        let required = ["Linux / test".to_owned(), "macOS / test".to_owned()];
+        let judged = problems("w.yml", text, &required, &[]).expect("a workflow that can be read");
+        assert_eq!(judged.posted, required.iter().cloned().collect::<BTreeSet<_>>());
+        assert_eq!(judged.unknown, Vec::<String>::new());
+        has(
+            &judged.problems,
+            "job test posts the required check Linux / test, but its if: (github.event_name == 'pull_request') can skip it",
+        );
+        has(&judged.problems, "job test posts the required check macOS / test, but its if:");
+        // Without the `if:` there is nothing to say, and the name as written is no check.
+        let fixed = text.replace("    if: github.event_name == 'pull_request'\n", "");
+        assert_eq!(check_required(&fixed, &["Linux / test"]), Vec::<String>::new());
+        let judged = problems("w.yml", &fixed, &["${{ matrix.os }} / test".to_owned()], &[]).expect("a workflow that can be read");
+        assert!(judged.posted.is_empty() && judged.problems.is_empty(), "{:?}", judged.problems);
     }
 
     const JOBS_OLD: &str = "\

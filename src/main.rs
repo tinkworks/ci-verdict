@@ -118,13 +118,15 @@ enum Cmd {
     #[command(after_help = "Exit codes: 0 every required check is posted by a job and always reports; 1 one might not \
 report, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
 workflows by that name: a misspelled name, a check from outside them (a GitHub App), or, when a job's check name \
-isn't written in its workflow (an expression, a matrix, a reusable workflow), one that can't be told.")]
+can't be read from its workflow (an expression other than a matrix value, a matrix that can't be expanded exactly, a \
+reusable workflow), one that can't be told.")]
     Workflows {
         /// The directory of workflows.
         #[arg(long, default_value = ".github/workflows")]
         dir: PathBuf,
-        /// A required check, by the name its job posts: the job's `name:` if set, else its id.
-        /// Can be given more than once. Defaults to `ci`.
+        /// A required check, by the name its job posts: the job's `name:` if set, else its id; for a
+        /// matrix job, each of its jobs' names as GitHub gives them (`test (Linux)`, or the `name:`
+        /// with its `${{ matrix.<key> }}` values put in). Can be given more than once. Defaults to `ci`.
         #[arg(long = "required", value_name = "NAME")]
         required: Vec<String>,
         /// Each one is a job deliberately left out of a required job's `needs:`, as

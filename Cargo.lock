@@ -54,6 +54,7 @@ dependencies = [
  "globset",
  "regex-automata",
  "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "toml",

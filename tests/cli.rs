@@ -1887,13 +1887,39 @@ fn workflows_a_required_check_no_job_posts_is_never_a_pass() {
 }
 
 #[test]
-fn workflows_cannot_tell_when_a_job_names_its_check_only_when_it_runs() {
-    // The matrix of #94: no job is named `Linux / test` as written, but one could post it.
+fn workflows_judges_each_check_a_matrix_job_posts() {
+    // The matrix of #94: `Linux / test` is posted by `test`, whose `if:` can skip it.
     let matrix = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: ${{ matrix.os }} / test\n    if: github.event_name == 'pull_request'\n    strategy:\n      matrix:\n        os: [Linux]\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_matrix_94", &[("m.yml", matrix)]);
+    let at = |required: &str| ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", required]);
+    let (code, out, err) = at("Linux / test");
+    assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+    assert!(
+        err.contains(
+            "m.yml: job test posts the required check Linux / test, but its if: (github.event_name == 'pull_request') can skip it"
+        ),
+        "{err}"
+    );
+    // The name as written is not a check: nothing posts it, and nothing is unknown.
+    let (code, _, err) = at("${{ matrix.os }} / test");
+    assert!(code == Some(2) && err.contains("no job of these workflows posts the required check ${{ matrix.os }} / test"), "{err}");
+    // Without the `if:` it always reports.
+    let fixed = matrix.replace("    if: github.event_name == 'pull_request'\n", "");
+    let dir = workflows_dir("workflows_matrix_94_fixed", &[("m.yml", &fixed)]);
+    let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "Linux / test"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn workflows_cannot_tell_when_a_job_names_its_check_only_when_it_runs() {
+    // A matrix only GitHub expands, and a reusable workflow: no job is named `Linux / test` as
+    // written, but one could post it.
+    let matrix = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: ${{ matrix.os }} / test\n    if: github.event_name == 'pull_request'\n    strategy:\n      matrix: ${{ fromJSON(inputs.matrix) }}\n    runs-on: x\n";
     let called = "on: [pull_request, merge_group]\njobs:\n  call:\n    uses: other/repo/.github/workflows/w.yml@v1\n";
-    for (file, text, why) in
-        [("m.yml", matrix, "m.yml job test (its name is an expression)"), ("c.yml", called, "c.yml job call (it calls a reusable workflow")]
-    {
+    for (file, text, why) in [
+        ("m.yml", matrix, "m.yml job test (its matrix can't be expanded here: the matrix is an expression)"),
+        ("c.yml", called, "c.yml job call (it calls a reusable workflow"),
+    ] {
         let dir = workflows_dir("workflows_cannot_tell", &[(file, text)]);
         let (code, out, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "Linux / test"]);
         assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
@@ -1908,16 +1934,24 @@ fn workflows_cannot_tell_when_a_job_names_its_check_only_when_it_runs() {
 #[test]
 fn workflows_a_matrix_or_a_reusable_workflow_called_ci_does_not_post_ci() {
     // GitHub names these `ci (a)` and `ci / <called job>`, so nobody posts `ci`.
-    for job in [
-        "  ci:\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
-        "  t:\n    name: ci\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
-        "  ci:\n    uses: ./.github/workflows/called.yml\n",
-        "  t:\n    name: ci\n    uses: o/r/.github/workflows/w.yml@v1\n",
-    ] {
+    for job in ["  ci:\n    uses: ./.github/workflows/called.yml\n", "  t:\n    name: ci\n    uses: o/r/.github/workflows/w.yml@v1\n"] {
         let text = format!("on: [pull_request, merge_group]\njobs:\n{job}");
         let dir = workflows_dir("workflows_called_ci", &[("w.yml", &text)]);
         let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
         assert!(code == Some(2) && err.contains("can't tell whether") && err.contains("required check ci "), "{text}{err}");
+    }
+    // A matrix's names are known: `ci (a)` and `ci (b)` are posted, `ci` is not.
+    for job in [
+        "  ci:\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
+        "  t:\n    name: ci\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
+    ] {
+        let text = format!("on: [pull_request, merge_group]\njobs:\n{job}");
+        let dir = workflows_dir("workflows_matrix_ci", &[("w.yml", &text)]);
+        let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+        assert!(code == Some(2) && err.contains("no job of these workflows posts the required check ci "), "{text}{err}");
+        let (code, _, err) =
+            ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "ci (a)", "--required", "ci (b)"]);
+        assert_eq!(code, Some(0), "{text}{err}");
     }
 }
 

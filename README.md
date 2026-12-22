@@ -224,13 +224,31 @@ left out; an `--outside` naming a job the workflow doesn't have is a problem its
 required check is left alone. Each problem is one line on stderr, `ci-verdict workflows: <problem>`, and the
 exit code is 1; nothing to say is 0, and a directory or workflow that cannot be read or parsed is 2.
 
+A job with a `strategy:` matrix posts one check for each job the matrix makes, and is judged for each of them
+that is required. The command makes them as GitHub's runner does: every combination of the values of the
+matrix's lists, less each that an `exclude` entry matches (in part is enough); an `include` entry adds its other
+values to each combination whose lists' values it matches, and one that matches none is a job of its own.
+Strings compare without regard to case, and keys are read without it. Each job is named by the job's `name:` with
+each `${{ matrix.<key> }}` replaced by its value, or else by the job's `name:` or id followed by its values:
+`test (Linux, 1)`, where the values an `include` entry adds to a combination don't appear, a job of an `include`
+entry of its own shows all its values, and an empty string is left out. Numbers are named as GitHub prints them,
+so `0x10` is `16`.
+
 A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
 for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from
 outside these workflows (a GitHub App), which the command can't judge. Some jobs' check names aren't written in
-their workflow: a `name:` with `${{ }}`; a `strategy:` with a matrix, which adds its values to each check's name
-(or a `strategy:` not written as a mapping); a `uses:` of a reusable workflow, whose checks are named
-`<caller> / <called job>`. Where there is one, the line says it can't tell whether a job posts the check, and
-names those jobs. Exit 2 outweighs 1, and every line is still printed:
+their workflow: a `name:` with `${{ }}`, other than `${{ matrix.<key> }}` in a job with a matrix; a `uses:` of a
+reusable workflow, whose checks are named `<caller> / <called job>`; and a matrix the command can't expand
+exactly. That is one with an expression anywhere in it (`${{ fromJSON(…) }}`), or a `strategy:` not written as a
+mapping; a value that is null, a list or a mapping, or a number GitHub may print another way (`3.10`, which it
+prints `3.1`, or `-0`); a key that isn't a name in ASCII; a tag or a merge key; a comparison of values of different types, or of text outside ASCII
+that differs; what GitHub refuses (an empty list or entry, an `exclude` key that isn't a list, a key twice); a
+`${{ matrix.<key> }}` that one of its jobs doesn't have; a name that comes out empty or with spaces around it, or
+longer than 100 characters, which GitHub cuts; or
+more than 256 jobs, GitHub's limit, more than 256 `include` or `exclude` entries, or more than 262,144 steps to
+expand it, so a crafted workflow costs little. Such a job never counts as posting a check. Where there is one,
+the line says it can't tell whether a job posts the check, and names those jobs. Exit 2 outweighs 1, and every
+line is still printed:
 
 ```bash
 ci-verdict workflows --outside ci.yml:cache-prune
