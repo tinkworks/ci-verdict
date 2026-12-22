@@ -113,9 +113,8 @@ ci-verdict kani --all                        # every harness crate
 
 The event is `--event`, else `$EVENT`: a pull request and the merge queue run none, a `*_dispatch` runs
 every harness crate, a push classifies its diff (a rename counts at its old path too), and anything else
-runs none. `--base` is read as in `plan` (see Limits): a branch behind it is judged by what it changed since it left. For such
-a branch every harness crate runs if it changed nothing since, or if the config has a `kani` check and differs between
-the two; and so it does where the two have no commit in common.
+runs none. Unlike `plan`, it compares `--base` and `--head` themselves, so a branch behind `--base` is also charged for what
+`--base` gained. After a forced push see Limits.
 
 In commits mode, a change to a workflow file is scoped to the job asking, when GitHub names that job
 (`$GITHUB_JOB`) and its workflow (`$GITHUB_WORKFLOW_REF`): an edit outside the job's block, and the blocks
@@ -422,8 +421,10 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
   one for each place in the patterns that the path can still be at: a few, or about 3,400 for 1,000 patterns that each
   start with `**/`, unless a pattern is made to be slow. On an Apple M3 Max (release build), 128 million steps
   take 0.3 to 0.5 s, by the pattern (2026-12-22), so a runner half as fast still answers in about a second, and on that Mac's
-  slowest cores (`taskpolicy -b`) they take up to 1.7 s. Mek's and tot's configs plan 100,000 made-up paths of 37 bytes in 0.2
-  and 0.3 s (2026-12-21): `ci-verdict plan --paths <list> --config <config> --check rust`.
+  slowest cores (`taskpolicy -b`) they take up to 1.7 s. Of 100,000 made-up
+  paths of about 37 bytes, mek's and reseetz's configs plan every list tried; tot's runs everything for all three, and erk's and
+  rust-build's for two of them (2026-12-22): `ci-verdict plan --paths <list> --config <config>`, with
+  `crates/thing-core/src/module<N>/a.rs`, `docs/some/deeper/folder/page<N>.md` and `unknown/place/with/some/file<N>.bin`.
 - A config can have 1000 checks, patterns and crates, and 64 kB of them.
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`. `--base` is where `--head` left it, their merge
@@ -432,10 +433,13 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
   this change: a file both sides changed the same way then counts as unchanged, since it is the same at `--base` and
   `--head`. A config that differs between them runs everything. Workflow changes aren't scoped to a
   job's blocks when `--head` is behind.
-- `--base` has to be a commit whose checks passed. After a forced push the commit that was pushed over may be one, while the
-  merge base may never have run. So where `--base` is the `before` of the event of a GitHub run (`$GITHUB_EVENT_NAME` and
-  `$GITHUB_EVENT_PATH`), the two commits are compared, and also if that file can't be read or a push doesn't say.
-  Elsewhere the command can't tell: don't give `--base` any other commit that was pushed over.
+- `--base` has to be a commit whose checks passed. A push on top of a red commit is judged only by what it adds.
+- After a forced push, neither the commit that was pushed over nor the merge base is sure to have passed. So where `--base` is
+  the `before` of the event of a GitHub run (`$GITHUB_EVENT_NAME` and `$GITHUB_EVENT_PATH`) and `--head` isn't on top of it,
+  `plan` and `kani` run what either comparison needs, so a skip is right if the check passed at one of them.
+  Without a single merge base that can be told (none, two, or a shallow clone), or with no change since it, everything runs. An
+  event that can't be read, or a push that doesn't say, counts as such a push. Elsewhere the command can't tell: don't give
+  `--base` a commit that was pushed over.
 - `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
   nothing in a field it judges — is exit 2, never a pass.
 
