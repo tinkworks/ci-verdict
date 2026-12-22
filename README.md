@@ -429,15 +429,16 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
 - Both commits must be in the clone: in `actions/checkout`, set `fetch-depth`. `--base` is where `--head` left it, their merge
   base, as `git diff base...head` reads it, so a branch behind `origin/main` isn't charged for what main changed since. With no
-  commit in common everything runs. A shallow clone, or two merge bases, compares the two commits instead, as before
-  this change: a file both sides changed the same way then counts as unchanged, since it is the same at `--base` and
+  commit in common everything runs. A shallow clone, or two merge bases, compares the two commits instead: a file both sides changed the same way then counts as unchanged, since it is the same at `--base` and
   `--head`. A config that differs between them runs everything. Workflow changes aren't scoped to a
   job's blocks when `--head` is behind.
 - `--base` has to be a commit whose checks passed. A push on top of a red commit is judged only by what it adds.
 - After a forced push, neither the commit that was pushed over nor the merge base is sure to have passed. So where `--base` is
   the `before` of the event of a GitHub run (`$GITHUB_EVENT_NAME` and `$GITHUB_EVENT_PATH`) and `--head` isn't on top of it,
   `plan` and `kani` run what either comparison needs, so a skip is right if the check passed at one of them.
-  Without a single merge base that can be told (none, two, or a shallow clone), or with no change since it, everything runs. An
+  Without a single merge base that can be told (none, two, or a shallow clone), or with no change since it, everything runs. A shallow
+  clone that doesn't show `--head` on top of `--base` makes an ordinary push look like a forced one, so fetch the commits
+  between them. An
   event that can't be read, or a push that doesn't say, counts as such a push. Elsewhere the command can't tell: don't give
   `--base` a commit that was pushed over.
 - `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
