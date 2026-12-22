@@ -96,7 +96,7 @@ fn too_much_to_look_at_runs_everything() {
 
 /// #85: a config at the entry limit, of patterns that each start with `**/`, ran everything past 82 paths of 36 bytes.
 #[test]
-fn a_thousand_slow_patterns_plan_hundreds_of_paths() {
+fn a_thousand_slow_patterns_plan_a_thousand_paths() {
     let mut text = String::new();
     for check in 0..10 {
         text += &format!("[check.c{check}]\npaths = [");
@@ -107,7 +107,7 @@ fn a_thousand_slow_patterns_plan_hundreds_of_paths() {
     }
     let config = Config::parse(&text).expect("parse");
     // c9's patterns match none of them.
-    let changed: Vec<String> = (0..700).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect();
+    let changed: Vec<String> = (0..1000).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect();
     let plan = config.plan(&changed);
     for (name, check) in &plan.checks {
         let want = if name == "c9" {
@@ -138,55 +138,6 @@ fn the_steps_are_for_every_path_of_a_command() {
     assert!(rest.checks["a"].run && rest.checks["a"].why.contains("too long to look at"), "{rest:?}");
     // Under a second in a debug build; with a budget for each path it took 100 times one path.
     assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
-}
-
-/// A submodule changes under its own name, and a pattern for the files in it doesn't match that.
-#[test]
-fn a_path_that_stands_for_a_folder_counts_for_the_files_in_it() {
-    let text = "full = ['*/lib/build.sh']\nnothing = ['vendor/*', 'docs/*']\n[check.lib]\npaths = ['vendor/lib/**']\n\
-        [check.rust]\npaths = ['**/*.rs']\n[check.web]\npaths = ['web/**']\n[check.kani]\nkani = true\npaths = ['docs/k/*']\n";
-    let config = Config::parse(text).expect("parse");
-    let plan = |path: &str, folder: bool| {
-        let mut steps = config.steps(&[path]);
-        steps.stand_for_folders(folder.then(|| path.to_owned()));
-        let plan = steps.plan_with_contents_and_kani(&[path.to_owned()], &|_| None, &["x".to_owned()]);
-        plan.checks.into_iter().filter(|(_, c)| c.run).map(|(name, _)| name).collect::<Vec<_>>()
-    };
-    assert_eq!(plan("vendor/lib", false), [""; 0]);
-    assert_eq!(plan("vendor/lib", true), ["kani", "lib", "rust", "web"], "it can hold a file that needs every check");
-    assert_eq!(plan("vendor/other", true), ["rust"]);
-    assert_eq!(plan("docs/k", true), ["kani", "rust"]);
-    let mut steps = config.steps(&["docs/k"]);
-    steps.stand_for_folders(["docs/k".to_owned()]);
-    assert_eq!(steps.kani_crates(&["docs/k".into()], &["x".into()]), ["x"]);
-}
-
-/// `kani_crates` names the crates that a plan's `kani` check is for, so it can't be empty where that check runs.
-#[test]
-fn what_runs_everything_runs_every_harness() {
-    let text = "full = ['ci/**']\nnothing = ['docs/**', 'crates/**', 'apps']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n";
-    let config = Config::parse(text).expect("parse");
-    let harness = ["a".to_owned(), "b".to_owned()];
-    for (path, want) in [
-        ("ci/x", &["a", "b"][..]),
-        ("unknown", &["a", "b"]),
-        ("docs//x", &["a", "b"]),
-        ("Cargo.lock", &["a", "b"]),
-        ("docs/x", &[]),
-        ("crates/a/src/lib.rs", &["a"]),
-        ("crates/c/src/lib.rs", &[]),
-        // A link or a submodule in the place of a crate, its `src/` or all of them; git names no other folder.
-        ("crates/a", &["a"]),
-        ("crates/b/src", &["b"]),
-        ("apps", &["a", "b"]),
-        ("crates/a/Cargo.toml", &[]),
-    ] {
-        let changed = [path.to_owned()];
-        assert_eq!(config.kani_crates(&changed, &harness), want, "{path}");
-        let plan = config.plan_with_contents_and_kani(&changed, &|_| None, &harness);
-        assert_eq!(plan.checks["kani"].run, !want.is_empty(), "{path}: {plan:?}");
-        assert!(want.is_empty() || config.plan(&changed).checks["kani"].run, "{path}, without the harness crates");
-    }
 }
 
 #[test]

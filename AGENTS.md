@@ -5,11 +5,10 @@ Decides which CI checks a change needs, and whether they all passed.
 ## Map
 
 - `src/blobs.rs`: the files of a commit from git's object store (`git cat-file --batch`), named by `git diff --raw` and
-  `git ls-tree` as bytes, for `contains`, the harness scan at `--head` and what a changed link leads to.
+  `git ls-tree` as bytes, for `contains` and the harness scan at `--head`.
 - `src/crates.rs`: the folders a crate builds from, read with `cargo metadata`.
-- `src/kani.rs`: which crates have Kani harnesses in a checkout or a commit's tree (a condition, path or import with
-  `kani`, or a macro that holds one, under `crates/*/src` or `apps/*/src`, through links). `src/main.rs` drives `kani` and
-  `plan`'s `kani` check with it.
+- `src/kani.rs`: which crates have Kani harnesses in a checkout or a commit's tree (a `cfg(…kani…)` or
+  `cfg_attr(…kani…)` line, or `kani::proof`, under `crates/*/src` or `apps/*/src`), and the line that says so. `src/main.rs` drives `kani` and `plan`'s `kani` check with it.
 - `src/globs.rs`: all patterns as one automaton that counts its steps. No cache: a stranger's pattern could fill it.
 - `src/lib.rs`: the library, for programs that link it. Its input can come from strangers, so each cost has a limit in
   `src/plan.rs`, and `tests/library.rs` tries them.

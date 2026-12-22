@@ -150,7 +150,7 @@ const MAX_ENTRIES: usize = 1000;
 const BASE_STEPS: usize = 10_000_000;
 /// A config of 1,000 patterns that each start with `**/` takes about 3,400 a byte.
 const STEPS_PER_BYTE: usize = 4096;
-/// Under half a second on an Apple M3 Max (2026-12-21), so that a runner half as fast still answers in one.
+/// At most about half a second on an Apple M3 Max (2026-12-22), so that a runner half as fast still answers in about one.
 const MAX_STEPS: usize = 128_000_000;
 /// How much of a path a reason shows, in characters.
 const MAX_SHOWN: usize = 200;
@@ -327,7 +327,7 @@ impl Config {
     /// The steps for looking at `paths`, for all the plans and [`Steps::covers`] of one command together: 10 million, and
     /// 4096 for each byte of the paths, at most 128 million. Past them every plan runs everything.
     pub fn steps<P: AsRef<str>>(&self, paths: &[P]) -> Steps<'_> {
-        let mut steps = Steps { config: self, search: self.globs.search(0), granted: 0, folders: BTreeSet::new() };
+        let mut steps = Steps { config: self, search: self.globs.search(0), granted: 0 };
         steps.grant(BASE_STEPS);
         steps.more(paths);
         steps
@@ -349,8 +349,7 @@ impl Config {
     /// [`Config::plan`], with the contents of the changed files: `read` gives a changed path's text, or
     /// `None` when it is unknown, unreadable or too large to give. A `contains` check then runs when a
     /// changed file's text holds one of its substrings, and also when any changed file's text is unknown --
-    /// unknown never proves absence. A file read as `Some("")`, such as a deleted one, holds nothing. Taking
-    /// a substring away can need the check too: give the text from before the change as well, one after the other.
+    /// unknown never proves absence. A file read as `Some("")`, such as a deleted one, holds nothing.
     ///
     /// A `kani` check has no file contents to look for: without the harness crates, which only a checkout
     /// knows, it runs whenever one of its `paths` changed or a `crates/…/src/…` or `apps/…/src/…` file
@@ -373,11 +372,37 @@ impl Config {
     }
 
     /// The crates with Kani harnesses that `changed` needs: every one of `harness_crates` when a path
-    /// matches the `kani` check's `paths` or makes [`Config::plan`] run everything, and a harness crate when
-    /// a file under its `src/` changed, each once, in the order the paths first need it. Without a `kani`
-    /// check only the last rule applies. Without any path there is none.
+    /// matches the `kani` check's `paths`, and a harness crate when a file under its `src/` changed, each
+    /// once, in the order the paths first need it. Without a `kani` check only the second rule applies.
+    /// A change that takes too long to look at returns every harness crate.
     pub fn kani_crates(&self, changed: &[String], harness_crates: &[String]) -> Vec<String> {
-        self.steps(changed).kani_crates(changed, harness_crates)
+        let mut selected: Vec<String> = Vec::new();
+        let mut search = self.steps(changed).search;
+        for path in changed {
+            if let Some(place) = self.kani {
+                match search.find(path) {
+                    None => {
+                        let mut all: Vec<String> = Vec::new();
+                        for harness in harness_crates {
+                            push_unique(&mut all, harness);
+                        }
+                        return all;
+                    }
+                    Some(found) if found.iter().any(|&pattern| matches!(self.uses[pattern], Use::Check(p) if p == place)) => {
+                        for harness in harness_crates {
+                            push_unique(&mut selected, harness);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(crate_name) = formal_kani_crate(path)
+                && harness_crates.iter().any(|harness| harness == crate_name)
+            {
+                push_unique(&mut selected, crate_name);
+            }
+        }
+        selected
     }
 
     /// What the `kani` check does for a change whose first trigger path is `trigger`, with harness
@@ -391,8 +416,10 @@ impl Config {
                     let mut selected: Vec<String> = Vec::new();
                     let mut first_path: Option<&String> = None;
                     for path in changed {
-                        for name in kani_crates_of(path, crates) {
-                            push_unique(&mut selected, name);
+                        if let Some(crate_name) = formal_kani_crate(path)
+                            && crates.iter().any(|harness| harness == crate_name)
+                        {
+                            push_unique(&mut selected, crate_name);
                             first_path.get_or_insert(path);
                         }
                     }
@@ -407,7 +434,7 @@ impl Config {
                     true,
                     format!("{} changed, but whether Kani harnesses are needed isn't known without a checkout, so it runs", shown(path)),
                 ),
-                None => match changed.iter().find(|path| may_be_kani_src(path)) {
+                None => match changed.iter().find(|path| formal_kani_crate(path).is_some()) {
                     Some(path) => (
                         true,
                         format!(
@@ -424,7 +451,6 @@ impl Config {
     fn plan_inner(
         &self,
         search: &mut Search<'_>,
-        stand_for: &BTreeSet<String>,
         changed: &[String],
         read: &dyn Fn(&str) -> Option<String>,
         harness: Option<&[String]>,
@@ -436,26 +462,18 @@ impl Config {
         // The first path that needs each check.
         let mut first = vec![None; self.checks.len()];
         for path in changed {
-            if !as_git_writes_it(path) {
+            if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
                 return self.all(&format!("{} isn't a path as git writes it, so everything runs", shown(path)));
             }
-            let Some(found) = search.find(path) else { return self.all(TOO_LONG) };
+            let Some(found) = search.find(path) else {
+                return self.all("the change takes too long to look at, so everything runs");
+            };
             let mut known = !found.is_empty();
             for &pattern in found {
                 match self.uses[pattern] {
                     Use::Full => return self.all(&format!("{} needs every check", shown(path))),
                     Use::Nothing => {}
                     Use::Check(place) => _ = first[place].get_or_insert(path),
-                }
-            }
-            if stand_for.contains(path) {
-                let Some(below) = search.below(path) else { return self.all(TOO_LONG) };
-                for &pattern in below {
-                    match self.uses[pattern] {
-                        Use::Full => return self.all(&format!("{} can hold a file that needs every check", shown(path))),
-                        Use::Nothing => {}
-                        Use::Check(place) => _ = first[place].get_or_insert(path),
-                    }
                 }
             }
             for (place, folders) in &self.folders {
@@ -531,8 +549,6 @@ pub struct Steps<'a> {
     config: &'a Config,
     search: Search<'a>,
     granted: usize,
-    /// The paths of [`Steps::stand_for_folders`].
-    folders: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Steps<'_> {
@@ -556,14 +572,6 @@ impl Steps<'_> {
         self.search.grant(steps);
     }
 
-    /// Says that these paths, where they are among the changed ones, stand for a folder and not for one file: a submodule,
-    /// or a link to a folder. Git names only the submodule or the link, though every file below it may have changed. So
-    /// each plan also counts the patterns that could match a file below it, such as `vendor/lib/**` for `vendor/lib`. They
-    /// don't cover the path itself.
-    pub fn stand_for_folders(&mut self, paths: impl IntoIterator<Item = String>) {
-        self.folders.extend(paths);
-    }
-
     /// [`Config::covers`], or `None` once the steps ran out.
     pub fn covers(&mut self, path: &str) -> Option<bool> {
         let found = !self.search.find(path)?.is_empty();
@@ -577,7 +585,7 @@ impl Steps<'_> {
 
     /// [`Config::plan_with_contents`].
     pub fn plan_with_contents(&mut self, changed: &[String], read: &dyn Fn(&str) -> Option<String>) -> Plan {
-        self.config.plan_inner(&mut self.search, &self.folders, changed, read, None)
+        self.config.plan_inner(&mut self.search, changed, read, None)
     }
 
     /// [`Config::plan_with_contents_and_kani`].
@@ -587,40 +595,7 @@ impl Steps<'_> {
         read: &dyn Fn(&str) -> Option<String>,
         harness_crates: &[String],
     ) -> Plan {
-        self.config.plan_inner(&mut self.search, &self.folders, changed, read, Some(harness_crates))
-    }
-
-    /// [`Config::kani_crates`].
-    pub fn kani_crates(&mut self, changed: &[String], harness_crates: &[String]) -> Vec<String> {
-        let mut selected: Vec<String> = Vec::new();
-        for path in changed {
-            if let Some(place) = self.config.kani
-                && self.needs_every_harness(path, place)
-            {
-                for harness in harness_crates {
-                    push_unique(&mut selected, harness);
-                }
-                break;
-            }
-            for name in kani_crates_of(path, harness_crates) {
-                push_unique(&mut selected, name);
-            }
-        }
-        selected
-    }
-
-    /// Whether `path` is one of the `kani` check's, or one for which a plan runs everything.
-    fn needs_every_harness(&mut self, path: &str, kani: usize) -> bool {
-        let config = self.config;
-        let counts = |found: &[usize]| {
-            found.iter().any(|&p| matches!(config.uses[p], Use::Full) || matches!(config.uses[p], Use::Check(c) if c == kani))
-        };
-        let Some(found) = self.search.find(path) else { return true };
-        let known = !found.is_empty() || config.folders.iter().any(|(_, folders)| folders.have(path));
-        if !known || counts(found) || !as_git_writes_it(path) {
-            return true;
-        }
-        self.folders.contains(path) && self.search.below(path).is_none_or(counts)
+        self.config.plan_inner(&mut self.search, changed, read, Some(harness_crates))
     }
 }
 
@@ -634,31 +609,6 @@ fn no_negation(patterns: &[String], whose: &str) -> Result<(), Error> {
         ))),
         None => Ok(()),
     }
-}
-
-const TOO_LONG: &str = "the change takes too long to look at, so everything runs";
-
-fn as_git_writes_it(path: &str) -> bool {
-    !path.split('/').any(|part| matches!(part, "" | "." | ".."))
-}
-
-/// Those of `harness_crates` whose `src/` the changed `path` is in. A submodule or a link in place of the `src/`, the
-/// crate or all crates changes under its own name, and that is the only way git names a folder.
-fn kani_crates_of<'a>(path: &'a str, harness_crates: &'a [String]) -> Vec<&'a str> {
-    if let Some(name) = formal_kani_crate(path) {
-        return harness_crates.iter().filter(|h| *h == name).map(String::as_str).collect();
-    }
-    if !may_be_kani_src(path) {
-        return Vec::new();
-    }
-    let holds = |name: &str| ["crates", "apps"].iter().any(|top| Path::new(top).join(name).join("src").starts_with(path));
-    harness_crates.iter().map(String::as_str).filter(|name| holds(name)).collect()
-}
-
-/// Whether `path` is under a crate's `src/`, or may stand for one.
-fn may_be_kani_src(path: &str) -> bool {
-    let parts: Vec<&str> = path.splitn(4, '/').collect();
-    matches!(parts[..], ["crates" | "apps"] | ["crates" | "apps", _] | ["crates" | "apps", _, "src", ..])
 }
 
 /// The crate of `crates/<crate>/src/…` or `apps/<crate>/src/…` in `path`, if it is one.

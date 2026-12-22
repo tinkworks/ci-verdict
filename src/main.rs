@@ -35,7 +35,7 @@ enum Cmd {
     /// Print the checks a change needs, each with the reason, as one line of JSON.
     Plan {
         /// The commit the change is compared with: where `--head` left it, their merge base, as `git diff base...head`. In
-        /// a GitHub run for a push whose `before` it is, that commit itself.
+        /// a GitHub run whose event has it as `before`, that commit itself.
         #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
         base: Option<String>,
         /// Defaults to HEAD.
@@ -286,14 +286,13 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 let mut behind = None;
                 let change = match (&paths, &base) {
                     (Some(list), _) => Change::Listed(listed(list)?),
-                    // One git call says what changed, and its answer is used for the names, the kinds and the contents.
                     (None, Some(base)) => {
                         let head = head.as_deref().unwrap_or("HEAD");
                         match fork_point(base, head)? {
-                            Fork::Same => Change::between(base, head)?,
+                            Fork::Same => Change::Commits(base.clone(), head.to_owned()),
                             Fork::At(fork) => {
-                                behind = Some(changed(base, head)?);
-                                Change::between(&fork, head)?
+                                behind = Some(changed(base, head, &[])?);
+                                Change::Commits(fork, head.to_owned())
                             }
                             Fork::None => {
                                 let why = format!("{} and {} have no commit in common, so everything runs", escaped(base), escaped(head));
@@ -303,7 +302,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     }
                     (None, None) => anyhow::bail!("give --base, --paths or --all"),
                 };
-                let changed = change.paths();
+                let changed = change.paths()?;
                 // A change to the config on `--base` since the fork changes how the merge is judged, too.
                 if let Some(p) = behind.iter().flatten().find(|p| is_own(p)) {
                     let why = format!("{p} differs between --base and --head, and it decides the plan, so everything runs");
@@ -311,7 +310,6 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 }
                 // One budget for the whole command: neither the paths nor the config can make each path cost it again.
                 let mut steps = config.steps(&changed);
-                steps.stand_for_folders(change.folders()?);
                 if config.strict() {
                     // A change to the config can take the rule of a file that didn't change.
                     if changed.iter().any(is_own) {
@@ -330,15 +328,15 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 // above ran on the unscoped list, so scoping can't hide a file without a rule. A branch
                 // behind `--base` isn't scoped: which blocks a job needs may have changed on `--base`.
                 let (scoped, scoped_out, scoped_job) = match &change {
-                    Change::Commits { base, head, .. } if behind.is_none() => scope_workflow(&changed, base, head, &workflow_readers),
-                    Change::Commits { .. } | Change::Listed(_) => (changed.clone(), Vec::new(), String::new()),
+                    Change::Commits(base, head) if behind.is_none() => scope_workflow(&changed, base, head, &workflow_readers),
+                    Change::Commits(..) | Change::Listed(_) => (changed.clone(), Vec::new(), String::new()),
                 };
                 let only_scoped_out = |paths: &[String]| {
                     format!("only {} changed, outside job {}'s block and the blocks it needs: not its input", paths.join(", "), scoped_job)
                 };
-                // Two commits are judged by the files of both, a list by the work tree.
+                // Two commits are judged by the files of the newer one, a list by the work tree.
                 let read: Reader<'_> = match &change {
-                    Change::Commits { files, .. } => Box::new(commit_reader(files)),
+                    Change::Commits(base, head) => Box::new(commit_reader(base, head)),
                     Change::Listed(_) => Box::new(file_reader(work_tree().ok().flatten())),
                 };
                 // A change that narrows the config must not be judged by the narrowed one.
@@ -1650,7 +1648,7 @@ enum Fork {
 
 /// As `git diff base...head` reads it, but only where that is sure: see [`Fork`].
 fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
-    // The checks were green at the commit that was pushed over, and not where the two parted: that one may never have run.
+    // The checks were green at the commit that was pushed over. Where the two parted, they may never have run.
     if pushed_over(base)? {
         return Ok(Fork::Same);
     }
@@ -1670,19 +1668,20 @@ fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
     Ok(if *fork == commit(Path::new("."), base)? { Fork::Same } else { Fork::At(fork.clone()) })
 }
 
-/// Whether this is a GitHub run for a push, and `base` the commit that the branch was at before it. Also if GitHub's file
-/// about the event doesn't say: comparing the two commits then only names more files.
+/// Whether this is a GitHub run for a push, to a branch or a pull request, and `base` is where that was before it. If
+/// GitHub's file about the event can't be read, or a push doesn't say, it may be: comparing the two commits names every file
+/// that differs between them.
 fn pushed_over(base: &str) -> anyhow::Result<bool> {
-    if std::env::var("GITHUB_EVENT_NAME").as_deref() != Ok("push") {
-        return Ok(false);
+    let Some(name) = std::env::var_os("GITHUB_EVENT_NAME").filter(|name| !name.is_empty()) else { return Ok(false) };
+    let text = std::env::var_os("GITHUB_EVENT_PATH").and_then(|file| std::fs::read(file).ok());
+    let Some(event) = text.and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok()) else { return Ok(true) };
+    match event.get("before").and_then(serde_json::Value::as_str) {
+        Some(before) => Ok(before == commit(Path::new("."), base)?),
+        None => Ok(name == "push"),
     }
-    let event = std::env::var_os("GITHUB_EVENT_PATH").and_then(|file| std::fs::read(file).ok());
-    let event = event.and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
-    let base = commit(Path::new("."), base)?;
-    Ok(event.as_ref().and_then(|event| event.get("before")?.as_str()).is_none_or(|before| before == base))
 }
 
-/// Whether the change of `path` can be one of a config with these names. A submodule or a linked directory changes under its
+/// Whether a change of `path` can be one of the config with these names. A submodule or a linked directory changes under its
 /// own name, not the config's.
 fn decides(own: &[PathBuf], path: &str) -> bool {
     own.iter().any(|own| own.starts_with(path))
@@ -1694,57 +1693,22 @@ fn split_lines(text: &[u8]) -> Vec<String> {
 
 /// Where the changed files come from.
 enum Change {
-    Commits { base: String, head: String, files: Vec<blobs::Changed> },
+    Commits(String, String),
     Listed(Vec<String>),
 }
 
 impl Change {
-    fn between(base: &str, head: &str) -> anyhow::Result<Self> {
-        Ok(Self::Commits { base: base.to_owned(), head: head.to_owned(), files: diff(base, head)? })
-    }
-
-    fn paths(&self) -> Vec<String> {
+    fn paths(&self) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Commits { files, .. } => names(files),
-            Self::Listed(paths) => paths.clone(),
+            Self::Commits(base, head) => changed(base, head, &[]),
+            Self::Listed(paths) => Ok(paths.clone()),
         }
-    }
-
-    /// The changed paths that are a submodule or lead to a folder, before or after: the files in it changed with them, and
-    /// git doesn't name those. A link that isn't known to lead to a file of the commit counts.
-    fn folders(&self) -> anyhow::Result<Vec<String>> {
-        let (base, head, files) = match self {
-            Self::Commits { base, head, files } => (base, head, files),
-            Self::Listed(paths) => {
-                let Some(root) = work_tree().ok().flatten() else { return Ok(Vec::new()) };
-                return Ok(paths.iter().filter(|p| root.join(p).is_dir()).cloned().collect());
-            }
-        };
-        let mut follow = None;
-        let mut found = Vec::new();
-        for file in files {
-            let mut folder = file.old.is_submodule() || file.new.is_submodule();
-            for (rev, side) in [(base, &file.old), (head, &file.new)] {
-                if folder || !side.is_link() {
-                    continue;
-                }
-                let follow = match &mut follow {
-                    Some(follow) => follow,
-                    none => none.insert(blobs::Blobs::start_following(Path::new("."))?),
-                };
-                folder = !side.exact || side.path.contains('\n') || !follow.is_a_file(rev, &side.path)?;
-            }
-            if folder {
-                found.push(file.new.path.clone());
-            }
-        }
-        Ok(found)
     }
 
     /// The changed files without the deleted ones.
     fn still_there(&self) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Commits { files, .. } => Ok(files.iter().filter(|f| !f.new.is_gone()).map(|f| f.new.path.clone()).collect()),
+            Self::Commits(base, head) => changed(base, head, &["--diff-filter=d"]),
             Self::Listed(paths) => {
                 let there = There::now()?;
                 Ok(paths.iter().filter(|p| there.has(p)).cloned().collect())
@@ -1755,7 +1719,7 @@ impl Change {
     /// Every file, changed or not.
     fn files(&self) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Commits { head, .. } => files(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", "--end-of-options", head]),
+            Self::Commits(_, head) => files(&["ls-tree", "-r", "--full-tree", "--name-only", "-z", "--end-of-options", head]),
             // A listed file may be one git doesn't know yet.
             Self::Listed(paths) => {
                 let there = There::now()?;
@@ -1889,23 +1853,12 @@ fn kani_cmd(
     let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
     // The work tree is needed whatever the event; the scan of harness crates only when the event can run one.
     kani_top()?;
-    let own = if all { Vec::new() } else { in_work_tree(&path)? };
     let at = head.as_deref();
-    // As `plan` judges the check: a change to the config itself needs every harness, and so does whatever runs everything.
-    let needed = |change: &Change, harness: Vec<String>| {
-        let changed = change.paths();
-        if config.has_kani() && changed.iter().any(|p| decides(&own, p)) {
-            return anyhow::Ok(harness);
-        }
-        let mut steps = config.steps(&changed);
-        steps.stand_for_folders(change.folders()?);
-        Ok(steps.kani_crates(&changed, &harness))
-    };
     let selected = if all {
         harness_crates_at(at)?
     } else if let Some(list) = &paths {
         let harness = harness_crates_at(at)?;
-        needed(&Change::Listed(listed(list)?), harness)?
+        config.kani_crates(&listed(list)?, &harness)
     } else {
         let event = flag_or_env(event, "EVENT").unwrap_or_default();
         if event == "pull_request" || event == "merge_group" {
@@ -1919,12 +1872,14 @@ fn kani_cmd(
             let harness = harness_crates_at(at)?;
             let head = head.as_deref().unwrap_or("HEAD");
             match fork_point(base, head)? {
-                Fork::Same => needed(&Change::between(base, head)?, harness)?,
+                Fork::Same => config.kani_crates(&changed(base, head, &[])?, &harness),
                 Fork::At(fork) => {
-                    let change = Change::between(&fork, head)?;
-                    // Nothing to judge, as when `--head` is behind; or judged by another config on `--base`.
-                    let other = config.has_kani() && changed(base, head)?.iter().any(|p| decides(&own, p));
-                    if change.paths().is_empty() || other { harness } else { needed(&change, harness)? }
+                    let since = changed(&fork, head, &[])?;
+                    // As in `plan`: another config on `--base` may judge the merge differently.
+                    let own = in_work_tree(&path)?;
+                    let other_config = config.has_kani() && changed(base, head, &[])?.iter().any(|p| decides(&own, p));
+                    // Without a change since the fork, `--head` is only behind, and there is nothing to choose by.
+                    if since.is_empty() || other_config { harness } else { config.kani_crates(&since, &harness) }
                 }
                 Fork::None => harness,
             }
@@ -1949,16 +1904,9 @@ fn harness_crates_at(head: Option<&str>) -> anyhow::Result<Vec<String>> {
     let top = kani_top()?;
     match head {
         Some(head) if !is_checkout(head)? => {
-            let list = |paths: &[&str]| {
-                let command = ["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", head];
-                let out = git_in(&top, &[&command, paths].concat())?;
-                ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
-                blobs::parse_ls_tree(&out.stdout)
-            };
-            let mut entries = list(&["crates", "apps"])?;
-            if kani::has_link(&entries) {
-                entries = list(&[])?;
-            }
+            let out = git_in(&top, &["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", head, "--", "crates", "apps"])?;
+            ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
+            let entries = blobs::parse_ls_tree(&out.stdout)?;
             let mut blobs = blobs::Blobs::start(&top)?;
             // A file that isn't UTF-8 holds no harness, as in the checkout.
             kani::harness_crates_in_tree(&entries, |oid| Ok(blobs.read(oid, None)?.and_then(|bytes| String::from_utf8(bytes).ok())))
@@ -1992,25 +1940,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| format!("{}", path.display()))
 }
 
-/// The files that differ between the two commits. A rename counts as both its paths, and a submodule counts even if
+/// Paths that differ between the two commits. A rename counts as both its paths, and a submodule counts even if
 /// `.gitmodules` says to ignore it.
-fn diff(base: &str, head: &str) -> anyhow::Result<Vec<blobs::Changed>> {
+fn changed(base: &str, head: &str, more: &[&str]) -> anyhow::Result<Vec<String>> {
     let out = Command::new("git")
-        .args(["diff", "--raw", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z"])
+        .args(["diff", "--name-only", "--no-renames", "--no-relative", "--ignore-submodules=none", "-z"])
+        .args(more)
         .args(["--end-of-options", base, head, "--"])
         .output()
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
-    blobs::parse_raw_diff(&out.stdout)
-}
-
-fn names(files: &[blobs::Changed]) -> Vec<String> {
-    files.iter().map(|f| f.new.path.clone()).collect()
-}
-
-/// The names of what [`diff`] finds.
-fn changed(base: &str, head: &str) -> anyhow::Result<Vec<String>> {
-    Ok(names(&diff(base, head)?))
+    Ok(split_nul(&out.stdout))
 }
 
 /// The files that this git command names.
@@ -2050,17 +1990,9 @@ fn in_work_tree(file: &Path) -> anyhow::Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     };
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let resolve = |file: &Path| Some(file.parent()?.canonicalize().ok()?.join(file.file_name()?));
-    let resolved = resolve(&dir.join(file.file_name().unwrap_or_default()));
+    let resolved = dir.canonicalize().map(|dir| dir.join(file.file_name().unwrap_or_default()));
     // On Linux a pipe resolves to a path that doesn't exist.
-    let mut names = vec![std::path::absolute(file).ok(), resolved.clone(), file.canonicalize().ok()];
-    // Each link on the way to it decides what it is, too.
-    let mut at = resolved;
-    for _ in 0..40 {
-        let Some(next) = at.as_ref().and_then(|at| resolve(&at.parent()?.join(std::fs::read_link(at).ok()?))) else { break };
-        names.push(Some(next.clone()));
-        at = Some(next);
-    }
+    let names = [std::path::absolute(file), resolved, file.canonicalize()];
     Ok(names.into_iter().flatten().filter_map(|p| p.strip_prefix(&root).ok().map(Path::to_owned)).collect())
 }
 
@@ -2105,7 +2037,6 @@ fn scope_workflow(changed: &[String], base: &str, head: &str, workflow_readers: 
         };
         if let Some(touched) = workflows::jobs_touched(&old, &new)
             && !touched.contains(&job)
-            && workflows::has_job(&new, &job)
         {
             eprintln!("ci-verdict: {} changed outside job {}'s block and the blocks it needs: not its input", escaped(path), escaped(&job));
             scoped_out.push(path.clone());
@@ -2130,44 +2061,48 @@ fn git_show(rev: &str, path: &str) -> Option<String> {
 /// The text of a changed file, for a check's `contains` substrings.
 type Reader<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
 
-/// Reads a changed file as it is at both commits, one after the other, from git's object store, for a check's `contains`
-/// substrings: taking the last of them away can break the check as well as adding one. A file has at most 1 MiB; a larger
-/// one, one whose text can't be told ([`blobs::text`]), a link, a submodule, and all of them when git can't say, is `None`.
-/// Where there is no file at one of the commits it holds nothing. Its object is found from the diff, so a name that isn't
-/// UTF-8 is read too.
-fn commit_reader(files: &[blobs::Changed]) -> impl Fn(&str) -> Option<String> {
-    // `None` for a name that two files have once it is made UTF-8, so neither is read for the other.
-    let mut named: BTreeMap<&str, Option<&blobs::Changed>> = BTreeMap::new();
-    for file in files {
-        named.entry(&file.new.path).and_modify(|twice| *twice = None).or_insert(Some(file));
+/// The changed files at `head` by name, for [`commit_reader`]: `None` for a name that two files have once it is made
+/// UTF-8, so neither is read for the other.
+type AtHead = (BTreeMap<String, Option<blobs::Entry>>, blobs::Blobs);
+
+fn at_head(base: &str, head: &str) -> anyhow::Result<AtHead> {
+    let out = Command::new("git")
+        .args(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none"])
+        .args(["--end-of-options", base, head, "--"])
+        .output()
+        .context("start git")?;
+    ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut named: BTreeMap<String, Option<blobs::Entry>> = BTreeMap::new();
+    for entry in blobs::parse_raw_diff(&out.stdout)? {
+        named.entry(entry.path.clone()).and_modify(|twice| *twice = None).or_insert(Some(entry));
     }
-    // Started once, on the first file read; `None` inside once git has failed.
-    let state: RefCell<Option<Option<blobs::Blobs>>> = RefCell::new(None);
-    move |path: &str| {
-        let file = (*named.get(path)?)?;
-        let mut both = String::new();
-        // A file that only became executable is the same at both.
-        let old = (file.old.oid != file.new.oid).then_some(&file.old);
-        for side in [Some(&file.new), old].into_iter().flatten().filter(|side| !side.is_gone()) {
-            if !side.is_file() {
-                return None;
-            }
-            let mut state = state.borrow_mut();
-            let blobs = state.get_or_insert_with(|| blobs::Blobs::start(Path::new(".")).ok()).as_mut()?;
-            let Ok(bytes) = blobs.read(&side.oid, Some(LARGEST_READ)) else {
-                // Its answers can't be trusted after one went wrong.
-                *state = Some(None);
-                return None;
-            };
-            both += &blobs::text(bytes?)?;
-            both.push('\n');
-        }
-        Some(both)
-    }
+    Ok((named, blobs::Blobs::start(Path::new("."))?))
 }
 
-/// How much of a file is searched for a check's `contains` substrings.
-const LARGEST_READ: u64 = 1 << 20;
+/// Reads a changed file as it is at `head`, from git's object store, for a check's `contains` substrings: at most 1 MiB,
+/// a larger, unreadable or non-UTF-8 file is `None`, and so is a link, a submodule, and all of them when git can't say.
+/// A file deleted at `head` is `Some("")`. Its object is found from the diff, so a name that isn't UTF-8 is read too.
+fn commit_reader<'a>(base: &'a str, head: &'a str) -> impl Fn(&str) -> Option<String> + 'a {
+    // Asked for once, on the first file read; `None` inside once git has failed.
+    let state: RefCell<Option<Option<AtHead>>> = RefCell::new(None);
+    move |path: &str| {
+        let mut state = state.borrow_mut();
+        let (named, blobs) = state.get_or_insert_with(|| at_head(base, head).ok()).as_mut()?;
+        let entry = named.get(path)?.as_ref()?;
+        if entry.mode == "000000" {
+            return Some(String::new());
+        }
+        if !entry.is_file() {
+            return None;
+        }
+        let Ok(bytes) = blobs.read(&entry.oid, Some(1_048_576)) else {
+            // Its answers can't be trusted after one went wrong.
+            *state = Some(None);
+            return None;
+        };
+        String::from_utf8(bytes?).ok()
+    }
+}
 
 /// Reads a changed file under `root`, for a check's `contains` substrings: at most 1 MiB, a larger or
 /// unreadable file is `None`, a deleted (or never-there) one is `Some("")`, and without a work tree
@@ -2190,13 +2125,12 @@ fn file_reader(root: Option<PathBuf>) -> impl Fn(&str) -> Option<String> {
         match File::open(root.join(rel)) {
             Ok(mut file) => {
                 let mut bytes = Vec::new();
-                if Read::by_ref(&mut file).take(LARGEST_READ + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LARGEST_READ {
+                if Read::by_ref(&mut file).take(1_048_577).read_to_end(&mut bytes).is_err() || bytes.len() > 1_048_576 {
                     return None;
                 }
-                blobs::text(bytes)
+                String::from_utf8(bytes).ok()
             }
-            // A link that leads nowhere is there.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(root.join(rel)).is_err() => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut index = index.borrow_mut();
                 absent(index.get_or_insert_with(|| There::at(root.clone()).ok()).as_ref()?, path)
             }

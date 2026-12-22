@@ -64,46 +64,6 @@ impl Search<'_> {
         Some(&self.found)
     }
 
-    /// The numbers of the patterns that match `folder` with `/` and any text after it. Nothing if the steps ran out.
-    pub(crate) fn below(&mut self, folder: &str) -> Option<&[usize]> {
-        if self.out || self.reach(format!("{folder}/").as_bytes()).is_none() {
-            self.out = true;
-            return None;
-        }
-        Some(&self.found)
-    }
-
-    /// Finds every match that can be reached from where `path` ends, whatever bytes follow.
-    fn reach(&mut self, path: &[u8]) -> Option<()> {
-        self.walk(path)?;
-        self.found.clear();
-        self.round = self.round.checked_add(1)?;
-        while let Some(place) = self.places.pop() {
-            self.steps = self.steps.checked_sub(1)?;
-            if std::mem::replace(&mut self.seen[place], self.round) == self.round {
-                continue;
-            }
-            match self.nfa.state(place) {
-                State::ByteRange { trans } => self.places.push(trans.next),
-                State::Sparse(all) => {
-                    self.steps = self.steps.checked_sub(all.transitions.len())?;
-                    self.places.extend(all.transitions.iter().map(|t| t.next));
-                }
-                State::Dense(all) => {
-                    self.steps = self.steps.checked_sub(all.transitions.len())?;
-                    self.places.extend(all.transitions.iter().filter(|&&to| to != StateID::ZERO));
-                }
-                State::Look { next, .. } | State::Capture { next, .. } => self.places.push(*next),
-                State::Union { alternates } => self.places.extend(alternates),
-                State::BinaryUnion { alt1, alt2 } => self.places.extend([alt1, alt2]),
-                State::Match { pattern_id } => self.found.push(pattern_id.as_usize()),
-                State::Fail => {}
-            }
-        }
-        Some(())
-    }
-
-    /// Leaves in `places` where the path can still be at its end.
     fn walk(&mut self, path: &[u8]) -> Option<()> {
         self.found.clear();
         self.places.clear();
@@ -220,28 +180,6 @@ mod tests {
             }
         }
         assert!(matches > 5000, "{matches}");
-    }
-
-    /// What a folder has to be judged by: a pattern that matches some file in it is among them, and one that can't isn't.
-    #[test]
-    fn below_finds_the_patterns_for_files_in_a_folder() {
-        for (pattern, folder, want) in [
-            ("vendor/lib/**", "vendor/lib", true),
-            ("vendor/lib/src/*.rs", "vendor/lib", true),
-            ("**/*.rs", "vendor/lib", true),
-            ("vendor/**", "vendor/lib", true),
-            ("vendor/l?b/[a-c]*", "vendor/lib", true),
-            ("{x,vendor/lib/a}", "vendor/lib", true),
-            ("vendor/lib", "vendor/lib", false),
-            ("vendor/*", "vendor/lib", false),
-            ("vendor/library/**", "vendor/lib", false),
-            ("*.rs", "vendor", false),
-            ("other/**", "vendor", false),
-        ] {
-            let globs = Globs::new([pattern.to_owned()].iter()).expect("globs");
-            assert_eq!(globs.search(usize::MAX).below(folder).expect("steps") == [0], want, "{pattern} below {folder}");
-            assert!(globs.search(0).below(folder).is_none(), "the steps end it");
-        }
     }
 
     #[test]
