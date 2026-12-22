@@ -35,6 +35,7 @@ enum Cmd {
     /// Print the checks a change needs, each with the reason, as one line of JSON.
     Plan {
         /// The commit the change is compared with: where `--head` left it, their merge base, as `git diff base...head`.
+        /// Where a GitHub run is for a forced push over it, what differs from that commit itself counts too.
         #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
         base: Option<String>,
         /// Defaults to HEAD.
@@ -59,7 +60,8 @@ enum Cmd {
     },
     /// Print `kani=<crates>`: the crates whose Kani harnesses an event runs, and append it to `$GITHUB_OUTPUT`.
     Kani {
-        /// The commit the change is compared with. Required unless `--paths` or `--all`.
+        /// The commit the change is compared with. Where a GitHub run is for a forced push over it, what changed since
+        /// `--head` left it counts too. Required unless `--paths` or `--all`.
         #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
         base: Option<String>,
         /// Defaults to HEAD.
@@ -283,16 +285,23 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
                 // A branch is compared with where it left `--base`, not with what `--base` gained since.
-                let mut behind = None;
+                let (mut behind, mut unsure) = (None, false);
                 let change = match (&paths, &base) {
                     (Some(list), _) => Change::Listed(listed(list)?),
                     (None, Some(base)) => {
                         let head = head.as_deref().unwrap_or("HEAD");
+                        let over = pushed_over(base, head)?;
                         match fork_point(base, head)? {
-                            Fork::Same => Change::Commits(base.clone(), head.to_owned()),
+                            Fork::Same => {
+                                // Pushed over, `--head` isn't on top of it, so the merge base couldn't be told.
+                                unsure = over;
+                                Change::Commits(vec![base.clone()], head.to_owned())
+                            }
                             Fork::At(fork) => {
                                 behind = Some(changed(base, head, &[])?);
-                                Change::Commits(fork, head.to_owned())
+                                // Without a change since the fork everything runs, so nothing may be added to that.
+                                let both = over && !changed(&fork, head, &[])?.is_empty();
+                                Change::Commits(if both { vec![fork, base.clone()] } else { vec![fork] }, head.to_owned())
                             }
                             Fork::None => {
                                 let why = format!("{} and {} have no commit in common, so everything runs", escaped(base), escaped(head));
@@ -326,9 +335,12 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 // A workflow change is an input only of the jobs whose blocks it touches, when this job is
                 // one of that workflow's jobs and doesn't read workflow files itself. The strict checks
                 // above ran on the unscoped list, so scoping can't hide a file without a rule. A branch
-                // behind `--base` isn't scoped: which blocks a job needs may have changed on `--base`.
+                // behind `--base` isn't scoped: which blocks a job needs may have changed on `--base`. Nor is one whose
+                // merge base with a commit that was pushed over can't be told.
                 let (scoped, scoped_out, scoped_job) = match &change {
-                    Change::Commits(base, head) if behind.is_none() => scope_workflow(&changed, base, head, &workflow_readers),
+                    Change::Commits(bases, head) if behind.is_none() && !unsure => {
+                        scope_workflow(&changed, &bases[0], head, &workflow_readers)
+                    }
                     Change::Commits(..) | Change::Listed(_) => (changed.clone(), Vec::new(), String::new()),
                 };
                 let only_scoped_out = |paths: &[String]| {
@@ -336,11 +348,12 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 };
                 // Two commits are judged by the files of the newer one, a list by the work tree.
                 let read: Reader<'_> = match &change {
-                    Change::Commits(base, head) => Box::new(commit_reader(base, head)),
+                    Change::Commits(bases, head) => Box::new(commit_reader(bases, head)),
                     Change::Listed(_) => Box::new(file_reader(work_tree().ok().flatten())),
                 };
                 // A change that narrows the config must not be judged by the narrowed one.
                 let mut plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
+                    _ if unsure => config.all("what a commit that was pushed over left undone can't be told, so everything runs"),
                     Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
                     None => match &harness {
                         Some(crates) => steps.plan_with_contents_and_kani(changed, &read, crates),
@@ -1664,20 +1677,38 @@ fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
     Ok(if *fork == commit(Path::new("."), base)? { Fork::Same } else { Fork::At(fork.clone()) })
 }
 
+/// Whether this is a GitHub run for a forced push, to a branch or a pull request, and `base` is the commit that was pushed
+/// over. Its checks may have failed or been cancelled, or they passed where the merge base never ran, so what differs from
+/// either counts. If GitHub's file about the event can't be read, or a push doesn't say, it may be.
+fn pushed_over(base: &str, head: &str) -> anyhow::Result<bool> {
+    let Some(name) = std::env::var_os("GITHUB_EVENT_NAME").filter(|name| !name.is_empty()) else { return Ok(false) };
+    let here = Path::new(".");
+    let text = std::env::var_os("GITHUB_EVENT_PATH").and_then(|file| std::fs::read(file).ok());
+    let event = text.and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+    let maybe = match event.as_ref().map(|event| event.get("before").and_then(serde_json::Value::as_str)) {
+        // For an annotated tag it is the tag's own id. One that isn't in the clone, such as all zeros, isn't `base`.
+        Some(Some(before)) => commit(here, before).ok() == Some(commit(here, base)?),
+        Some(None) => name == "push",
+        None => true,
+    };
+    Ok(maybe && !is_ancestor(here, base, head)?)
+}
+
 fn split_lines(text: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(text).lines().map(str::to_owned).collect()
 }
 
 /// Where the changed files come from.
 enum Change {
-    Commits(String, String),
+    /// What differs between any of the first ones, of which there is at least one, and the last one.
+    Commits(Vec<String>, String),
     Listed(Vec<String>),
 }
 
 impl Change {
     fn paths(&self) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Commits(base, head) => changed(base, head, &[]),
+            Self::Commits(bases, head) => changed_since(bases, head, &[]),
             Self::Listed(paths) => Ok(paths.clone()),
         }
     }
@@ -1685,7 +1716,7 @@ impl Change {
     /// The changed files without the deleted ones.
     fn still_there(&self) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Commits(base, head) => changed(base, head, &["--diff-filter=d"]),
+            Self::Commits(bases, head) => changed_since(bases, head, &["--diff-filter=d"]),
             Self::Listed(paths) => {
                 let there = There::now()?;
                 Ok(paths.iter().filter(|p| there.has(p)).cloned().collect())
@@ -1846,7 +1877,16 @@ fn kani_cmd(
                 anyhow::bail!("give --base, --paths or --all");
             };
             let harness = harness_crates_at(at)?;
-            config.kani_crates(&changed(base, head.as_deref().unwrap_or("HEAD"), &[])?, &harness)
+            let head = head.as_deref().unwrap_or("HEAD");
+            let mut bases = vec![base.clone()];
+            if pushed_over(base, head)? {
+                match fork_point(base, head)? {
+                    Fork::At(fork) if !changed(&fork, head, &[])?.is_empty() => bases.push(fork),
+                    // There is nothing to choose by.
+                    _ => bases.clear(),
+                }
+            }
+            if bases.is_empty() { harness } else { config.kani_crates(&changed_since(&bases, head, &[])?, &harness) }
         } else {
             Vec::new()
         }
@@ -1915,6 +1955,15 @@ fn changed(base: &str, head: &str, more: &[&str]) -> anyhow::Result<Vec<String>>
         .context("start git")?;
     ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(split_nul(&out.stdout))
+}
+
+/// [`changed`] for each of these commits, every path once.
+fn changed_since(bases: &[String], head: &str, more: &[&str]) -> anyhow::Result<Vec<String>> {
+    let (mut all, mut seen) = (Vec::new(), BTreeSet::new());
+    for base in bases {
+        all.extend(changed(base, head, more)?.into_iter().filter(|path| seen.insert(path.clone())));
+    }
+    Ok(all)
 }
 
 /// The files that this git command names.
@@ -2029,16 +2078,26 @@ type Reader<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
 /// UTF-8, so neither is read for the other.
 type AtHead = (BTreeMap<String, Option<blobs::Entry>>, blobs::Blobs);
 
-fn at_head(base: &str, head: &str) -> anyhow::Result<AtHead> {
-    let out = Command::new("git")
-        .args(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none"])
-        .args(["--end-of-options", base, head, "--"])
-        .output()
-        .context("start git")?;
-    ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+fn at_head(bases: &[String], head: &str) -> anyhow::Result<AtHead> {
     let mut named: BTreeMap<String, Option<blobs::Entry>> = BTreeMap::new();
-    for entry in blobs::parse_raw_diff(&out.stdout)? {
-        named.entry(entry.path.clone()).and_modify(|twice| *twice = None).or_insert(Some(entry));
+    for base in bases {
+        let out = Command::new("git")
+            .args(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--ignore-submodules=none"])
+            .args(["--end-of-options", base, head, "--"])
+            .output()
+            .context("start git")?;
+        ensure!(out.status.success(), "git diff: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let mut one: BTreeMap<String, Option<blobs::Entry>> = BTreeMap::new();
+        for entry in blobs::parse_raw_diff(&out.stdout)? {
+            one.entry(entry.path.clone()).and_modify(|twice| *twice = None).or_insert(Some(entry));
+        }
+        // A file that differs from both commits is the same one in both lists.
+        for (path, entry) in one {
+            let known = named.entry(path).or_insert_with(|| entry.clone());
+            if *known != entry {
+                *known = None;
+            }
+        }
     }
     Ok((named, blobs::Blobs::start(Path::new("."))?))
 }
@@ -2046,12 +2105,12 @@ fn at_head(base: &str, head: &str) -> anyhow::Result<AtHead> {
 /// Reads a changed file as it is at `head`, from git's object store, for a check's `contains` substrings: at most 1 MiB,
 /// a larger, unreadable or non-UTF-8 file is `None`, and so is a link, a submodule, and all of them when git can't say.
 /// A file deleted at `head` is `Some("")`. Its object is found from the diff, so a name that isn't UTF-8 is read too.
-fn commit_reader<'a>(base: &'a str, head: &'a str) -> impl Fn(&str) -> Option<String> + 'a {
+fn commit_reader<'a>(bases: &'a [String], head: &'a str) -> impl Fn(&str) -> Option<String> + 'a {
     // Asked for once, on the first file read; `None` inside once git has failed.
     let state: RefCell<Option<Option<AtHead>>> = RefCell::new(None);
     move |path: &str| {
         let mut state = state.borrow_mut();
-        let (named, blobs) = state.get_or_insert_with(|| at_head(base, head).ok()).as_mut()?;
+        let (named, blobs) = state.get_or_insert_with(|| at_head(bases, head).ok()).as_mut()?;
         let entry = named.get(path)?.as_ref()?;
         if entry.mode == "000000" {
             return Some(String::new());

@@ -150,8 +150,8 @@ const MAX_ENTRIES: usize = 1000;
 const BASE_STEPS: usize = 10_000_000;
 /// A config of 1,000 patterns that each start with `**/` takes about 3,400 a byte.
 const STEPS_PER_BYTE: usize = 4096;
-/// Under a second on an Apple M3 Max (2026-12-21).
-const MAX_STEPS: usize = 256_000_000;
+/// At most about half a second on an Apple M3 Max (2026-12-22), so that a runner half as fast still answers in about one.
+const MAX_STEPS: usize = 128_000_000;
 /// How much of a path a reason shows, in characters.
 const MAX_SHOWN: usize = 200;
 
@@ -325,7 +325,7 @@ impl Config {
     }
 
     /// The steps for looking at `paths`, for all the plans and [`Steps::covers`] of one command together: 10 million, and
-    /// 4096 for each byte of the paths, at most 256 million. Past them every plan runs everything.
+    /// 4096 for each byte of the paths, at most 128 million. Past them every plan runs everything.
     pub fn steps<P: AsRef<str>>(&self, paths: &[P]) -> Steps<'_> {
         let mut steps = Steps { config: self, search: self.globs.search(0), granted: 0 };
         steps.grant(BASE_STEPS);

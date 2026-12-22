@@ -169,24 +169,41 @@ fn a_config_that_costs_too_much_is_refused() {
     assert!(Config::parse(&format!("check.{}b = 1", "a.".repeat(100_000))).is_err());
 }
 
-#[test]
-fn a_slow_pattern_ends() {
-    let patterns = [format!("*a{}", "?".repeat(60_000)), format!("*a{}", "?".repeat(20)), "*a".repeat(30_000), "{a?,*b}".repeat(8000)];
+/// A short path is looked at with this pattern. A long one brings many steps, and they end all the same, at 128 million. A
+/// pattern that stays at few places however long the path is needs a longer one.
+fn ends(pattern: &str, len: usize) {
     let path = |len: usize| (0..len).map(|i| if i * 7919 % 13 < 6 { 'a' } else { 'c' }).collect::<String>();
-    for pattern in &patterns {
-        let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
-        settings.full = vec![pattern.clone()];
-        assert!(!Config::new(settings).expect("new").plan(&[path(15)]).checks["a"].run, "a short path is looked at");
-    }
-    // A long path brings many steps, and they end all the same: at 256 million.
     let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
-    settings.full = vec![patterns[0].clone()];
+    settings.full = vec![pattern.to_owned()];
     let config = Config::new(settings).expect("new");
+    assert!(!config.plan(&[path(15)]).checks["a"].run, "a short path is looked at");
+    let long = path(len);
     let start = Instant::now();
-    let long = &config.plan(&[path(5_000_000)]).checks["a"];
-    assert!(long.run && long.why.contains("too long to look at"), "{}", long.why);
+    let check = &config.plan(&[long]).checks["a"];
+    assert!(check.run && check.why.contains("too long to look at"), "{}", check.why);
     // A few seconds in a debug build. Without the limit it is minutes, also in a release build.
-    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+}
+
+// A test each, so that they run side by side.
+#[test]
+fn a_slow_pattern_of_many_places_ends() {
+    ends(&format!("*a{}", "?".repeat(60_000)), 1_000_000);
+}
+
+#[test]
+fn a_slow_pattern_of_twenty_places_ends() {
+    ends(&format!("*a{}", "?".repeat(20)), 20_000_000);
+}
+
+#[test]
+fn a_slow_pattern_of_many_stars_ends() {
+    ends(&"*a".repeat(30_000), 1_000_000);
+}
+
+#[test]
+fn a_slow_pattern_of_many_alternates_ends() {
+    ends(&"{a?,*b}".repeat(8000), 20_000_000);
 }
 
 #[test]
