@@ -1906,6 +1906,22 @@ fn workflows_cannot_tell_when_a_job_names_its_check_only_when_it_runs() {
 }
 
 #[test]
+fn workflows_a_matrix_or_a_reusable_workflow_called_ci_does_not_post_ci() {
+    // GitHub names these `ci (a)` and `ci / <called job>`, so nobody posts `ci`.
+    for job in [
+        "  ci:\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
+        "  t:\n    name: ci\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
+        "  ci:\n    uses: ./.github/workflows/called.yml\n",
+        "  t:\n    name: ci\n    uses: o/r/.github/workflows/w.yml@v1\n",
+    ] {
+        let text = format!("on: [pull_request, merge_group]\njobs:\n{job}");
+        let dir = workflows_dir("workflows_called_ci", &[("w.yml", &text)]);
+        let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+        assert!(code == Some(2) && err.contains("can't tell whether") && err.contains("required check ci "), "{text}{err}");
+    }
+}
+
+#[test]
 fn workflows_help_gives_the_exit_codes() {
     let (code, out, _) = ci_verdict_err(Path::new(env!("CARGO_TARGET_TMPDIR")), &["workflows", "--help"]);
     assert_eq!(code, Some(0), "{out}");

@@ -32,6 +32,8 @@ struct Job<'a> {
     id: String,
     /// The check it posts: its `name:` if set, else its id.
     check: String,
+    /// Whether `check` is the name GitHub gives it: not with an expression, a matrix or a `uses:`.
+    named: bool,
     fields: Vec<(&'a Yaml<'a>, &'a Yaml<'a>)>,
 }
 
@@ -73,7 +75,9 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
                 bail!("{file}: job {id} has nothing under it, so it can't be read");
             }
             let fields = entries_of(file, job_node, &format!("job {id}"))?;
-            if let Some(why) = unknown_name(file, &id, &fields)? {
+            let why = unknown_name(file, &id, &fields)?;
+            let named = why.is_none();
+            if let Some(why) = why {
                 unknown.push(format!("{file} job {id} ({why})"));
             }
             let check = match field(&fields, "name") {
@@ -83,7 +87,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
                     _ => id.clone(),
                 },
             };
-            jobs.push(Job { id, check, fields });
+            jobs.push(Job { id, check, named, fields });
         }
     }
     let job_ids: BTreeSet<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
@@ -104,7 +108,9 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
             continue;
         }
         posting.get_or_insert(job.check.as_str());
-        posted.insert(job.check.clone());
+        if job.named {
+            posted.insert(job.check.clone());
+        }
         found.extend(job_problems(file, job, &jobs, &job_ids, &outside_set)?);
     }
 
