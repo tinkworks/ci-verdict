@@ -234,9 +234,9 @@ fn tolerated_by(key: &str, names: &[String], matrix: &Matrix) -> BTreeMap<String
     out
 }
 
-/// The expression `text` is, when it is one `${{ }}` and nothing else.
+/// The expression `text` is, when it is one `${{ }}` and nothing else, no space around it either.
 fn whole_expression(text: &str) -> Option<&str> {
-    text.trim().strip_prefix("${{")?.strip_suffix("}}").map(str::trim)
+    text.strip_prefix("${{")?.strip_suffix("}}").map(str::trim)
 }
 
 /// The key of `matrix.<key>`, when that is all `expression` is.
@@ -1954,7 +1954,7 @@ jobs:
             ("        other: [a]\n", "test (a)", "and its matrix gives it no experimental"),
             ("        EXPERIMENTAL: [False]\n", "test (false)", ""),
         ] {
-            for value in ["${{ matrix.experimental }}", "' ${{matrix.Experimental}} '"] {
+            for value in ["${{ matrix.experimental }}", "'${{matrix.Experimental}}'"] {
                 let j = judged(&lenient(matrix, value), &[required], true);
                 assert!(j.posted.contains(required), "{required}: {matrix}");
                 match says {
@@ -1997,9 +1997,15 @@ jobs:
     #[test]
     fn continue_on_error_that_the_matrix_does_not_settle_is_never_a_pass() {
         let matrix = "        x: [false]\n";
-        for value in
-            ["${{ !matrix.x }}", "${{ matrix.x || false }}", "${{ matrix['x'] }}", "${{ MATRIX.x }}", "${{ matrix.x }}${{ matrix.x }}"]
-        {
+        for value in [
+            "${{ !matrix.x }}",
+            "${{ matrix.x || false }}",
+            "${{ matrix['x'] }}",
+            "${{ MATRIX.x }}",
+            "${{ matrix.x }}${{ matrix.x }}",
+            " ${{ matrix.x }}",
+            "${{ matrix.x }}\\n",
+        ] {
             let j = judged(&lenient(matrix, &format!("\"{value}\"")), &["test (false)"], true);
             assert_eq!((j.problems.len(), j.unsure.len()), (0, 1), "{value}: {:?} {:?}", j.problems, j.unsure);
         }

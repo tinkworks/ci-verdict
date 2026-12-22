@@ -321,7 +321,7 @@ gh pr list --state merged --limit 60 --json number,mergeCommit,statusCheckRollup
 ci-verdict main --base <last green sha> --log rust=rust.log --prs prs.json
 ```
 
-With `--limit 100`, GitHub answered HTTP 504 for three of the five repositories it was tried on, and with 60 for none ([#95](https://github.com/tinkworks/ci-verdict/issues/95)). If
+With `--limit 100`, GitHub answered HTTP 504 for three of the five public repositories it was tried on in December 2026, and with 60 for none ([#95](https://github.com/tinkworks/ci-verdict/issues/95)). If
 it still does, ask for fewer.
 
 Each merge then says what the failed job did on its pull request, and names the other merges that run can't have had, and
