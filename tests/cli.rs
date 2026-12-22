@@ -1827,10 +1827,13 @@ fn workflows_required_and_outside_come_from_the_command_line() {
     let gate = "on:\n  pull_request:\njobs:\n  gate:\n    runs-on: x\n";
     let dir = workflows_dir("workflows_gate", &[("w.yml", gate)]);
     let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
-    assert_eq!(at(&[]).0, Some(0), "gate posts no required check by default");
+    let (code, _, err) = at(&[]);
+    assert!(code == Some(2) && err.contains("posts the required check ci (the default"), "no job posts ci: {err}");
     let (code, _, err) = at(&["--required", "gate"]);
     assert!(code == Some(1) && err.contains("the required check gate"), "{err}");
-    assert_eq!(at(&["--required", "ci", "--required", "gate"]).0, Some(1));
+    // A required check no job posts outweighs one that might not report: exit 2, with both named.
+    let (code, _, err) = at(&["--required", "ci", "--required", "gate"]);
+    assert!(code == Some(2) && err.contains("the required check gate") && err.contains("the required check ci,"), "{err}");
     assert_eq!(at(&["--required", "gate", "--required", "gate"]).2.matches("doesn't run on").count(), 1);
 
     // A job left out with `--outside`, and one named that isn't there.
@@ -1849,6 +1852,89 @@ fn workflows_required_and_outside_come_from_the_command_line() {
     let (code, out, _) = ci_verdict_err(&dir, &["workflows", "--help"]);
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("--outside") && out.contains("deliberately left out") && out.contains("with its reason"), "{out}");
+}
+
+#[test]
+fn workflows_a_required_check_no_job_posts_is_never_a_pass() {
+    let dir = workflows_dir("workflows_misspelled", &[("ci.yml", CI_SHAPE)]);
+    let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
+    // A misspelled name: exit 2, naming it, and saying nothing was judged for it.
+    let (code, out, err) = at(&["--required", "tset"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.starts_with("ci-verdict workflows: ") && err.contains("no job of these workflows posts the required check tset,"), "{err}");
+    assert!(err.contains("nothing was judged for it") && err.contains("GitHub App"), "{err}");
+    // The right name passes, and so does the default `ci` when a job posts it.
+    assert_eq!(at(&["--required", "ci"]), (Some(0), String::new(), String::new()));
+    assert_eq!(at(&[]), (Some(0), String::new(), String::new()));
+    // A name only one of several is: the other is still named.
+    let (code, _, err) = at(&["--required", "ci", "--required", "tset"]);
+    assert!(code == Some(2) && err.contains("check tset,") && !err.contains("check ci"), "{err}");
+
+    // The default `ci`, where no job posts it: exit 2, saying it is the default.
+    let gate = "on: [pull_request, merge_group]\njobs:\n  gate:\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_no_default", &[("w.yml", gate)]);
+    let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+    assert!(code == Some(2) && err.contains("required check ci (the default: name yours with --required)"), "{err}");
+
+    // A repository with no workflows: the default directory isn't there, or is empty.
+    let root = workflows_dir("workflows_no_repo_workflows", &[("README.md", "")]);
+    let (code, out, err) = ci_verdict_err(&root, &["workflows"]);
+    assert!(code == Some(2) && out.is_empty() && err.contains(".github/workflows"), "{err}");
+    std::fs::create_dir_all(root.join(".github/workflows")).expect("mkdir");
+    let (code, _, err) = ci_verdict_err(&root, &["workflows", "--required", "tset"]);
+    assert!(code == Some(2) && err.contains("no workflows"), "{err}");
+}
+
+#[test]
+fn workflows_cannot_tell_when_a_job_names_its_check_only_when_it_runs() {
+    // The matrix of #94: no job is named `Linux / test` as written, but one could post it.
+    let matrix = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: ${{ matrix.os }} / test\n    if: github.event_name == 'pull_request'\n    strategy:\n      matrix:\n        os: [Linux]\n    runs-on: x\n";
+    let called = "on: [pull_request, merge_group]\njobs:\n  call:\n    uses: other/repo/.github/workflows/w.yml@v1\n";
+    for (file, text, why) in
+        [("m.yml", matrix, "m.yml job test (its name is an expression)"), ("c.yml", called, "c.yml job call (it calls a reusable workflow")]
+    {
+        let dir = workflows_dir("workflows_cannot_tell", &[(file, text)]);
+        let (code, out, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "Linux / test"]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+        assert!(
+            err.contains("can't tell whether a job of these workflows posts the required check Linux / test") && err.contains(why),
+            "{err}"
+        );
+        assert!(!err.contains("no job of these workflows posts"), "{err}");
+    }
+}
+
+#[test]
+fn workflows_a_matrix_or_a_reusable_workflow_called_ci_does_not_post_ci() {
+    // GitHub names these `ci (a)` and `ci / <called job>`, so nobody posts `ci`.
+    for job in [
+        "  ci:\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
+        "  t:\n    name: ci\n    strategy:\n      matrix:\n        os: [a, b]\n    runs-on: x\n",
+        "  ci:\n    uses: ./.github/workflows/called.yml\n",
+        "  t:\n    name: ci\n    uses: o/r/.github/workflows/w.yml@v1\n",
+    ] {
+        let text = format!("on: [pull_request, merge_group]\njobs:\n{job}");
+        let dir = workflows_dir("workflows_called_ci", &[("w.yml", &text)]);
+        let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+        assert!(code == Some(2) && err.contains("can't tell whether") && err.contains("required check ci "), "{text}{err}");
+    }
+}
+
+#[test]
+fn workflows_help_gives_the_exit_codes() {
+    let (code, out, _) = ci_verdict_err(Path::new(env!("CARGO_TARGET_TMPDIR")), &["workflows", "--help"]);
+    assert_eq!(code, Some(0), "{out}");
+    let codes = out.split_once("Exit codes:").map_or_default(|(_, codes)| codes.split_whitespace().collect::<Vec<_>>().join(" "));
+    for part in [
+        "0 every required check is posted",
+        "1 one might not report",
+        "2 a directory or workflow can't be read",
+        "misspelled name",
+        "can't be told",
+    ] {
+        assert!(codes.contains(part), "no {part:?} in: {out}");
+    }
 }
 
 /// `plan` with `GITHUB_JOB` and `GITHUB_WORKFLOW_REF` set, and the rest of the GitHub environment cleared.

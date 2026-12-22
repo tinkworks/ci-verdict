@@ -222,7 +222,15 @@ need every other job of the workflow, every name in its `needs:` being a job of 
 deliberately left out is listed with `--outside <workflow>:<job>` (repeatable), with its reason where it is
 left out; an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no
 required check is left alone. Each problem is one line on stderr, `ci-verdict workflows: <problem>`, and the
-exit code is 1; nothing to say is 0, and a directory or workflow that cannot be read or parsed is 2:
+exit code is 1; nothing to say is 0, and a directory or workflow that cannot be read or parsed is 2.
+
+A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
+for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from
+outside these workflows (a GitHub App), which the command can't judge. Some jobs' check names aren't written in
+their workflow: a `name:` with `${{ }}`; a `strategy:` with a matrix, which adds its values to each check's name
+(or a `strategy:` not written as a mapping); a `uses:` of a reusable workflow, whose checks are named
+`<caller> / <called job>`. Where there is one, the line says it can't tell whether a job posts the check, and
+names those jobs. Exit 2 outweighs 1, and every line is still printed:
 
 ```bash
 ci-verdict workflows --outside ci.yml:cache-prune
@@ -414,7 +422,7 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 | --- | --- |
 | 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that ran nothing |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 
