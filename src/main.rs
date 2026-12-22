@@ -115,6 +115,10 @@ enum Cmd {
         run: Option<String>,
     },
     /// Whether a required check always reports, in every workflow in a directory.
+    #[command(after_help = "Exit codes: 0 every required check is posted by a job and always reports; 1 one might not \
+report, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
+workflows by that name: a misspelled name, a check from outside them (a GitHub App), or, when a job's check name \
+isn't written in its workflow (an expression, a matrix, a reusable workflow), one that can't be told.")]
     Workflows {
         /// The directory of workflows.
         #[arg(long, default_value = ".github/workflows")]
@@ -387,10 +391,13 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
 }
 
 /// `workflows`: one line per problem on stderr and exit 1, nothing and exit 0. A directory or
-/// workflow that can't be read or parsed is an error (exit 2), never a pass.
+/// workflow that can't be read or parsed is an error (exit 2), never a pass, and so is a required
+/// check that no job of them posts by its name: one line each, saying whether a job whose check
+/// name isn't written in the workflow could be the one.
 fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::Result<ExitCode> {
     ensure!(required.iter().all(|name| !name.is_empty()), "--required: a name is empty");
-    let required = if required.is_empty() { vec!["ci".to_owned()] } else { required };
+    let by_default = required.is_empty();
+    let required = if by_default { vec!["ci".to_owned()] } else { required };
     let mut by_file: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for entry in outside {
         let (file, job) = entry
@@ -410,6 +417,7 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
     files.sort();
     ensure!(!files.is_empty(), "{}: no workflows (.yml or .yaml) in it", dir.display());
     let (mut red, mut seen) = (false, BTreeSet::new());
+    let (mut posted, mut unknown) = (BTreeSet::new(), Vec::new());
     for (file, path) in &files {
         seen.insert(file.clone());
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -417,11 +425,13 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
             Some(jobs) => jobs,
             None => &[],
         };
-        let found = workflows::problems(file, &text, &required, jobs).with_context(|| format!("{}", path.display()))?;
-        for problem in &found {
+        let judged = workflows::problems(file, &text, &required, jobs).with_context(|| format!("{}", path.display()))?;
+        for problem in &judged.problems {
             eprintln!("ci-verdict workflows: {}", escaped(problem));
         }
-        red |= !found.is_empty();
+        red |= !judged.problems.is_empty();
+        posted.extend(judged.posted);
+        unknown.extend(judged.unknown);
     }
     for (file, jobs) in &by_file {
         if seen.contains(file) {
@@ -435,7 +445,34 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String]) -> anyhow::R
             }
         }
     }
-    Ok(if red { ExitCode::from(1) } else { ExitCode::SUCCESS })
+    let mut missing = false;
+    for name in required.iter().collect::<BTreeSet<_>>() {
+        if posted.contains(name) {
+            continue;
+        }
+        missing = true;
+        let default = if by_default { " (the default: name yours with --required)" } else { "" };
+        let line = if unknown.is_empty() {
+            format!(
+                "{}: no job of these workflows posts the required check {name}{default}, so nothing was judged for it: check the name; a check posted from outside them, as by a GitHub App, can't be judged here",
+                dir.display()
+            )
+        } else {
+            format!(
+                "{}: can't tell whether a job of these workflows posts the required check {name}{default}: none does by that name, but the check names of these jobs aren't written in their workflows: {}",
+                dir.display(),
+                unknown.join(", ")
+            )
+        };
+        eprintln!("ci-verdict workflows: {}", escaped(&line));
+    }
+    Ok(if missing {
+        ExitCode::from(2)
+    } else if red {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// A flag's value, or the first environment variable that is set and not empty.

@@ -17,6 +17,16 @@ pub(crate) fn outside_problem(file: &str, job: &str) -> String {
     format!("--outside {file}:{job} names a job that {file} doesn't have")
 }
 
+/// What one workflow says about the required checks.
+pub(crate) struct Judged {
+    /// Every way a required check it posts could fail to report, one line each.
+    pub(crate) problems: Vec<String>,
+    /// The required checks a job of it posts by name.
+    pub(crate) posted: BTreeSet<String>,
+    /// Each job whose check name can't be read from the text, and why: it may post any check.
+    pub(crate) unknown: Vec<String>,
+}
+
 /// A job of a workflow, with the fields it was written with.
 struct Job<'a> {
     id: String,
@@ -37,8 +47,9 @@ enum Event<'a> {
 
 /// Every way a required check in `text` (the workflow `file`) could fail to report, or report green
 /// when a job it needed failed. `required` names the checks and `outside` the jobs of this workflow
-/// deliberately left out of a required job's `needs:`.
-pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[String]) -> anyhow::Result<Vec<String>> {
+/// deliberately left out of a required job's `needs:`. It also says which required checks the
+/// workflow posts, and which of its jobs post a check whose name only GitHub knows.
+pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[String]) -> anyhow::Result<Judged> {
     let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
     if docs.len() != 1 {
         bail!("{file}: can't be read as one workflow: it has {} YAML documents", docs.len());
@@ -49,7 +60,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     }
     let top = entries_of(file, doc, "the workflow")?;
 
-    let mut jobs: Vec<Job<'_>> = Vec::new();
+    let (mut jobs, mut unknown): (Vec<Job<'_>>, Vec<String>) = (Vec::new(), Vec::new());
     if let Some(jobs_node) = field(&top, "jobs")
         && !is_null(jobs_node)
     {
@@ -62,6 +73,9 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
                 bail!("{file}: job {id} has nothing under it, so it can't be read");
             }
             let fields = entries_of(file, job_node, &format!("job {id}"))?;
+            if let Some(why) = unknown_name(file, &id, &fields)? {
+                unknown.push(format!("{file} job {id} ({why})"));
+            }
             let check = match field(&fields, "name") {
                 None => id.clone(),
                 Some(name) => match scalar_text(file, name, &format!("job {id}'s name"))? {
@@ -84,11 +98,13 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
 
     let mut found: Vec<String> = Vec::new();
     let mut posting: Option<&str> = None;
+    let mut posted: BTreeSet<String> = BTreeSet::new();
     for job in &jobs {
         if !required_names.contains(&job.check.as_str()) {
             continue;
         }
         posting.get_or_insert(job.check.as_str());
+        posted.insert(job.check.clone());
         found.extend(job_problems(file, job, &jobs, &job_ids, &outside_set)?);
     }
 
@@ -102,7 +118,30 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     if let Some(check) = posting {
         found.extend(trigger_problems(file, &top, check)?);
     }
-    Ok(found)
+    Ok(Judged { problems: found, posted, unknown })
+}
+
+/// Why the checks job `id` posts aren't named by its `name:` or id as written, or `None` when they
+/// are. A name with an expression is known only when the job runs; a matrix adds its values to the
+/// name of each of its checks; a job that calls a reusable workflow posts one check for each job
+/// there, named `<this job> / <that job>`.
+fn unknown_name(file: &str, id: &str, fields: &[(&Yaml<'_>, &Yaml<'_>)]) -> anyhow::Result<Option<String>> {
+    if let Some(node) = field(fields, "name")
+        && scalar_text(file, node, &format!("job {id}'s name"))?.is_some_and(|name| name.contains("${{"))
+    {
+        return Ok(Some("its name is an expression".to_owned()));
+    }
+    if let Some(node) = field(fields, "strategy").filter(|node| !is_null(node)) {
+        // A strategy that can't be read as a mapping without a matrix may well have one.
+        let matrix = entries_of(file, node, "a strategy").map_or(true, |entries| field(&entries, "matrix").is_some());
+        if matrix {
+            return Ok(Some("a matrix adds its values to the names of its checks".to_owned()));
+        }
+    }
+    if field(fields, "uses").is_some() {
+        return Ok(Some("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned()));
+    }
+    Ok(None)
 }
 
 /// The jobs of a workflow that an edit from `old` to `new` is an input of: a job whose parsed mapping
@@ -563,17 +602,17 @@ mod tests {
     use super::*;
 
     fn check(text: &str) -> Vec<String> {
-        problems("w.yml", text, &["ci".to_owned()], &[]).expect("a workflow that can be read")
+        problems("w.yml", text, &["ci".to_owned()], &[]).expect("a workflow that can be read").problems
     }
 
     fn check_outside(text: &str, outside: &[&str]) -> Vec<String> {
         let outside: Vec<String> = outside.iter().map(|s| (*s).to_owned()).collect();
-        problems("w.yml", text, &["ci".to_owned()], &outside).expect("a workflow that can be read")
+        problems("w.yml", text, &["ci".to_owned()], &outside).expect("a workflow that can be read").problems
     }
 
     fn check_required(text: &str, required: &[&str]) -> Vec<String> {
         let required: Vec<String> = required.iter().map(|s| (*s).to_owned()).collect();
-        problems("w.yml", text, &required, &[]).expect("a workflow that can be read")
+        problems("w.yml", text, &required, &[]).expect("a workflow that can be read").problems
     }
 
     fn has(found: &[String], part: &str) {
@@ -808,6 +847,41 @@ jobs:
         // A name given twice judges the job once.
         let found = check_required(text, &["gate", "gate"]);
         assert_eq!(found.iter().filter(|p| p.contains("doesn't run on")).count(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn the_required_checks_posted_are_named() {
+        let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    runs-on: x\n  verdict:\n    name: ci\n    if: always()\n    needs: test\n    runs-on: x\n";
+        let required = ["ci".to_owned(), "tset".to_owned(), "test".to_owned()];
+        let judged = problems("w.yml", text, &required, &["test".to_owned()]).expect("a workflow that can be read");
+        // `test` by its id, `ci` by its name; `verdict` is not a check here, and `tset` no job's.
+        assert_eq!(judged.posted, ["ci".to_owned(), "test".to_owned()].into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(judged.unknown, Vec::<String>::new());
+        let judged = problems("w.yml", text, &["tset".to_owned()], &[]).expect("a workflow that can be read");
+        assert!(judged.posted.is_empty() && judged.problems.is_empty(), "{:?}", judged.problems);
+    }
+
+    #[test]
+    fn a_job_whose_check_name_is_not_written_is_unknown() {
+        for (job, why) in [
+            ("    name: ${{ matrix.os }} / test\n", "its name is an expression"),
+            ("    name: test ${{ inputs.x }}\n", "its name is an expression"),
+            ("    strategy:\n      matrix:\n        os: [Linux]\n", "a matrix adds its values"),
+            ("    strategy: ${{ fromJSON(needs.x.outputs.s) }}\n", "a matrix adds its values"),
+            ("    uses: ./.github/workflows/called.yml\n", "calls a reusable workflow"),
+            ("    uses: other/repo/.github/workflows/w.yml@v1\n", "calls a reusable workflow"),
+        ] {
+            let text = format!("on: [pull_request, merge_group]\njobs:\n  test:\n{job}    runs-on: x\n");
+            let judged = problems("w.yml", &text, &["ci".to_owned()], &[]).expect("a workflow that can be read");
+            assert_eq!(judged.unknown.len(), 1, "{text}");
+            assert!(judged.unknown[0].starts_with("w.yml job test (") && judged.unknown[0].contains(why), "{:?}", judged.unknown);
+        }
+        // A strategy without a matrix, and a plain name, leave the name as written.
+        for job in ["    strategy:\n      fail-fast: false\n", "    name: Test\n", ""] {
+            let text = format!("on: [pull_request, merge_group]\njobs:\n  test:\n{job}    runs-on: x\n");
+            let judged = problems("w.yml", &text, &["ci".to_owned()], &[]).expect("a workflow that can be read");
+            assert_eq!(judged.unknown, Vec::<String>::new(), "{text}");
+        }
     }
 
     const JOBS_OLD: &str = "\
