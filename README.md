@@ -81,7 +81,7 @@ check runs there; the command reads the changed files as they are at `--head` (`
 object store whatever is checked out, or in the work tree for `--paths`. When two commits are compared, a
 file is read up to 1 MiB: a larger, unreadable or non-UTF-8 file, a link or a submodule counts as maybe
 containing one, so the check runs; a deleted file holds nothing; and a file whose name isn't UTF-8 is read
-too. With `--paths`, a link is read through to its target, as before, and a name that isn't UTF-8 is exit 2.
+too. With `--paths`, a link is read through to its target, and a name that isn't UTF-8 is exit 2.
 `contains` covers no
 path: it is no rule for `strict`, and stops no file from running everything.
 
@@ -100,7 +100,7 @@ crates in the checkout, or in the tree of `--head` when that isn't the checkout'
 `#[cfg_attr(kani, kani::proof)]` and their nested forms), or the attribute `kani::proof` or
 `kani::proof_for_contract` under any condition — and runs the check for every one of them when a `paths` file
 changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
-`false`. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
+`false`, unless everything runs. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
 covers no path beyond its `paths`, as `contains` does not.
 
 `kani` prints the same list on its own, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`:
@@ -112,9 +112,12 @@ ci-verdict kani --all                        # every harness crate
 ```
 
 The event is `--event`, else `$EVENT`: a pull request and the merge queue run none, a `*_dispatch` runs
-every harness crate, a push classifies its diff (a rename counts at its old path too), and anything else
-runs none. Unlike `plan`, it compares `--base` and `--head` themselves, so a branch behind `--base` is also charged for what
-`--base` gained. After a forced push see Limits.
+every harness crate, a push classifies its diff (a rename counts at its old path too), and anything else, no event
+included, runs none. For a push and for `--paths` it lists every harness crate where `plan` would run everything: the config, a
+path in `full` or a path without a rule changed, no change was found, the two commits have none in common, or the change takes too
+long to look at. A file without a rule in a strict config, for which `plan` is exit 2, does the same. So if a push's `plan` runs
+the `kani` check, the list is empty only when no crate has a harness. It can name more than `plan` asks for: it counts what
+`--base` gained since the branch left it, and a change to a workflow in another job's block. After a forced push see Limits.
 
 In commits mode, a change to a workflow file is scoped to the job asking, when GitHub names that job
 (`$GITHUB_JOB`) and its workflow (`$GITHUB_WORKFLOW_REF`): an edit outside the job's block, and the blocks
@@ -436,11 +439,11 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 - After a forced push, neither the commit that was pushed over nor the merge base is sure to have passed. So where `--base` is
   the `before` of the event of a GitHub run (`$GITHUB_EVENT_NAME` and `$GITHUB_EVENT_PATH`) and `--head` isn't on top of it,
   `plan` and `kani` run what either comparison needs, so a skip is right if the check passed at one of them.
-  Without a single merge base that can be told (none, two, or a shallow clone), or with no change since it, everything runs. A shallow
-  clone that doesn't show `--head` on top of `--base` makes an ordinary push look like a forced one, so fetch the commits
-  between them. An
-  event that can't be read, or a push that doesn't say, counts as such a push. Elsewhere the command can't tell: don't give
-  `--base` a commit that was pushed over.
+  Without a single merge base that can be told (none, two, or a shallow clone), or with no change since it, everything runs.
+  A shallow clone may not show that `--head` is on top of `--base`. An ordinary push is still seen as one there, because its event
+  says `"forced": false`. A pull request's event doesn't say, so there everything runs: fetch the commits between the two. An
+  event that can't be read, or a push that doesn't name its `before`, counts as a forced push. Elsewhere the command can't tell:
+  don't give `--base` a commit that was pushed over.
 - `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
   nothing in a field it judges — is exit 2, never a pass.
 
