@@ -25,8 +25,9 @@ Decides which CI checks a change needs, and whether they all passed.
   in. The token goes through the environment, never an argument. It also makes the writes `explain-issue` is run for
   (label, issue create/edit/comment/close), through `gh` only.
 - `src/workflows.rs`: whether a required check always reports, parsed as YAML (which required checks a workflow's
-  jobs post, and which jobs' check names it can't read), and which jobs an edit to a workflow
-  touches (`jobs_touched`). Pure: text in, problems out; what it cannot read is an error.
+  jobs post, a matrix's expanded as GitHub's runner names its jobs, and which jobs' check names it can't read), and
+  which jobs an edit to a workflow touches (`jobs_touched`). Pure: text in, problems out; what it cannot read is an
+  error.
 - `src/explain.rs`: the pure pieces of `explain` — the rerun command for a failed job, the excerpt, how a rerun at a
   commit is judged, and whether a job may be rerun with the environment its workflow gives it, from the config's
   `replay` table. It also holds `explain-issue`'s pure pieces: the sanitized report, the verdict marker, the red line,
