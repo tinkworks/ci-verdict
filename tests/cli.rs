@@ -1900,14 +1900,18 @@ fn workflows_judges_each_check_a_matrix_job_posts() {
         ),
         "{err}"
     );
-    // The name as written is not a check: nothing posts it, and nothing is unknown.
+    // The name as written is the check GitHub posts when it skips the job.
     let (code, _, err) = at("${{ matrix.os }} / test");
-    assert!(code == Some(2) && err.contains("no job of these workflows posts the required check ${{ matrix.os }} / test"), "{err}");
+    assert!(code == Some(1) && err.contains("can skip it, and a skipped check counts as passing"), "{err}");
     // Without the `if:` it always reports.
     let fixed = matrix.replace("    if: github.event_name == 'pull_request'\n", "");
     let dir = workflows_dir("workflows_matrix_94_fixed", &[("m.yml", &fixed)]);
     let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "Linux / test"]);
     assert_eq!(code, Some(0), "{err}");
+    // It is never skipped now, so nothing posts the name as written, and nothing is unknown.
+    let (code, _, err) =
+        ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "${{ matrix.os }} / test"]);
+    assert!(code == Some(2) && err.contains("no job of these workflows posts the required check ${{ matrix.os }} / test"), "{err}");
 }
 
 #[test]

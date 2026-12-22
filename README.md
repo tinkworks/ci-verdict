@@ -232,7 +232,9 @@ Strings compare without regard to case, and keys are read without it. Each job i
 each `${{ matrix.<key> }}` replaced by its value, or else by the job's `name:` or id followed by its values:
 `test (Linux, 1)`, where the values an `include` entry adds to a combination don't appear, a job of an `include`
 entry of its own shows all its values, and an empty string is left out. Numbers are named as GitHub prints them,
-so `0x10` is `16`.
+so `0x10` is `16`. GitHub skips a job before it expands the job's matrix, and then posts one skipped check, by the
+job's `name:` as written (`${{ matrix.os }} / test`) or its id. So a matrix job that can be skipped, by its `if:`
+or by a failed need, is judged for that name too.
 
 A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
 for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from

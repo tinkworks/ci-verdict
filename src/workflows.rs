@@ -90,8 +90,9 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     } else {
         None
     };
+    let written = raw.as_ref().map(|docs| docs.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs)));
     for job in &mut jobs {
-        match checks_of(file, job, raw.as_ref()) {
+        match checks_of(file, job, written.as_ref()) {
             Ok(checks) => job.checks = Some(checks),
             Err(why) => {
                 unknown.push(format!("{file} job {} ({why})", job.id));
@@ -116,7 +117,10 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         // A job whose checks only GitHub knows is still judged by the name it is written with, but
         // never counts as posting it.
         let checks: &[String] = job.checks.as_deref().unwrap_or(std::slice::from_ref(&job.check));
-        for check in checks {
+        // GitHub skips a matrix job before it expands the matrix: the one check it then posts, as
+        // skipped, has the name as written.
+        let skipped = (job.checks.is_some() && !checks.contains(&job.check) && can_skip(file, job)?).then_some(&job.check);
+        for check in checks.iter().chain(skipped) {
             if !required_names.contains(&check.as_str()) {
                 continue;
             }
@@ -146,8 +150,8 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
 /// job>`. A matrix makes one job of each of its combinations, named by its `name:` with
 /// `${{ matrix.<key> }}` put in, or else by its `name:` or id with the combination's values after it:
 /// `test (Linux, 1)`. Any other expression in the name is known only when the job runs. `written`
-/// is the workflow read again with its values as written, for a job with a strategy.
-fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<Vec<Yaml<'_>>, String>>) -> Result<Vec<String>, String> {
+/// is each job of the workflow read again with its values as written, for a job with a strategy.
+fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &Yaml<'_>>, String>>) -> Result<Vec<String>, String> {
     if field(&job.fields, "uses").is_some() {
         return Err("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned());
     }
@@ -158,7 +162,7 @@ fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<Vec<Yaml<'_>>, S
             let combos = written
                 .ok_or_else(|| "it wasn't read as written".to_owned())
                 .and_then(|written| written.as_ref().map_err(Clone::clone))
-                .and_then(|docs| written_matrix(docs, &job.id))
+                .and_then(|jobs| written_matrix(jobs, &job.id))
                 .and_then(expand)
                 .map_err(|why| format!("its matrix can't be expanded here: {why}"))?;
             return matrix_names(&job.check, &combos);
@@ -221,13 +225,30 @@ fn load_as_written(text: &str) -> Result<Vec<Yaml<'_>>, String> {
     Ok(loader.into_documents())
 }
 
-/// The matrix of job `id`, in `docs` as written.
-fn written_matrix<'a>(docs: &'a [Yaml<'a>], id: &str) -> Result<&'a Yaml<'a>, String> {
+/// Each job of the workflow `docs` as written, by its id: read once, as every job with a matrix is
+/// looked up in it.
+fn written_jobs<'a>(docs: &'a [Yaml<'a>]) -> Result<BTreeMap<&'a str, &'a Yaml<'a>>, String> {
     let [doc] = docs else {
         return Err("it isn't one YAML document".to_owned());
     };
-    let jobs = written_field(doc, "jobs", "the workflow")?;
-    let job = written_field(jobs, id, "jobs")?;
+    let Yaml::Mapping(mapping) = written_field(doc, "jobs", "the workflow")? else {
+        return Err("jobs isn't a mapping".to_owned());
+    };
+    let mut jobs = BTreeMap::new();
+    for (key, job) in mapping {
+        if let Yaml::Representation(id, style, _) = key {
+            if *style == ScalarStyle::Plain && id == "<<" {
+                return Err("jobs has a merge key".to_owned());
+            }
+            jobs.insert(id.as_ref(), job);
+        }
+    }
+    Ok(jobs)
+}
+
+/// The matrix of job `id` as written.
+fn written_matrix<'a>(jobs: &BTreeMap<&str, &'a Yaml<'a>>, id: &str) -> Result<&'a Yaml<'a>, String> {
+    let job = jobs.get(id).ok_or_else(|| format!("jobs has no {id} as written"))?;
     let strategy = written_field(job, "strategy", "the job")?;
     written_field(strategy, "matrix", "its strategy")
 }
@@ -812,6 +833,16 @@ fn canonical(node: &Yaml<'_>) -> Option<String> {
     }
 }
 
+/// Whether GitHub can skip `job`: by its `if:`, or, without one that always runs it, by a failed
+/// need.
+fn can_skip(file: &str, job: &Job<'_>) -> anyhow::Result<bool> {
+    let cond = match field(&job.fields, "if") {
+        None => return Ok(field(&job.fields, "needs").is_some()),
+        Some(node) => scalar_text(file, node, &format!("job {}'s if", job.id))?,
+    };
+    Ok(!cond.is_some_and(|cond| always(&cond)))
+}
+
 /// The problems with one job that posts the required check `check`: its `if:`, its `continue-on-error:`, and
 /// the jobs it does or doesn't need.
 fn job_problems(
@@ -828,6 +859,12 @@ fn job_problems(
         Some(node) => name_list(file, node, &format!("job {}'s needs", job.id), false)?,
     };
     let has_needs = !needs.is_empty();
+    // A matrix job that is skipped posts one check, by its name as written, and none by this one.
+    let skipped = if job.checks.is_some() && check != job.check {
+        format!("and a skipped matrix job posts no {check}, only {}: the check never comes", job.check)
+    } else {
+        "and a skipped check counts as passing".to_owned()
+    };
     let if_node = field(&job.fields, "if");
     if has_needs {
         let cond = match if_node {
@@ -837,20 +874,17 @@ fn job_problems(
         match cond {
                 Some(cond) if always(&cond) => {}
                 Some(cond) => found.push(format!(
-                    "{file}: job {} posts the required check {} and needs other jobs, but its if: is {cond}: a failed need would skip it, and a skipped check counts as passing. Make it `if: always()`",
+                    "{file}: job {} posts the required check {} and needs other jobs, but its if: is {cond}: a failed need would skip it, {skipped}. Make it `if: always()`",
                     job.id, check
                 )),
                 None => found.push(format!(
-                    "{file}: job {} posts the required check {} and needs other jobs, but its if: is missing: a failed need would skip it, and a skipped check counts as passing. Make it `if: always()`",
+                    "{file}: job {} posts the required check {} and needs other jobs, but its if: is missing: a failed need would skip it, {skipped}. Make it `if: always()`",
                     job.id, check
                 )),
             }
     } else if let Some(node) = if_node {
         let shown = scalar_text(file, node, &format!("job {}'s if", job.id))?.unwrap_or_default();
-        found.push(format!(
-            "{file}: job {} posts the required check {}, but its if: ({shown}) can skip it, and a skipped check counts as passing",
-            job.id, check
-        ));
+        found.push(format!("{file}: job {} posts the required check {}, but its if: ({shown}) can skip it, {skipped}", job.id, check));
     }
     if let Some(node) = field(&job.fields, "continue-on-error") {
         let is_false = match plain(node) {
@@ -1387,7 +1421,9 @@ jobs:
         let jobs = entries_of("w.yml", field(&top, "jobs").expect("jobs"), "jobs").expect("jobs");
         let fields = entries_of("w.yml", jobs[0].1, "job test").expect("a job");
         let check = field(&fields, "name").map_or_else(|| "test".to_owned(), |name| scalar_text("w.yml", name, "").unwrap().unwrap());
-        checks_of("w.yml", &Job { id: "test".to_owned(), check, checks: None, fields }, Some(&load_as_written(&text)))
+        let written = load_as_written(&text);
+        let written = written.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs));
+        checks_of("w.yml", &Job { id: "test".to_owned(), check, checks: None, fields }, Some(&written))
     }
 
     fn matrix(matrix: &str) -> Result<Vec<String>, String> {
@@ -1594,11 +1630,34 @@ jobs:
             "job test posts the required check Linux / test, but its if: (github.event_name == 'pull_request') can skip it",
         );
         has(&judged.problems, "job test posts the required check macOS / test, but its if:");
+        has(&judged.problems, "a skipped matrix job posts no Linux / test, only ${{ matrix.os }} / test: the check never comes");
+        // The name as written is the check GitHub posts when it skips the job.
+        has(&check_required(text, &["${{ matrix.os }} / test"]), "can skip it, and a skipped check counts as passing");
         // Without the `if:` there is nothing to say, and the name as written is no check.
         let fixed = text.replace("    if: github.event_name == 'pull_request'\n", "");
         assert_eq!(check_required(&fixed, &["Linux / test"]), Vec::<String>::new());
         let judged = problems("w.yml", &fixed, &["${{ matrix.os }} / test".to_owned()], &[]).expect("a workflow that can be read");
         assert!(judged.posted.is_empty() && judged.problems.is_empty(), "{:?}", judged.problems);
+    }
+
+    #[test]
+    fn a_matrix_job_that_can_be_skipped_posts_its_name_as_written() {
+        // `gate` always reports `ci`, but the matrix job `ci` posts a skipped `ci` beside it.
+        let text = |skip: &str| {
+            format!(
+                "on: [pull_request, merge_group]\njobs:\n  p:\n    runs-on: x\n  ci:\n{skip}    strategy:\n      matrix:\n        os: [a]\n    runs-on: x\n  gate:\n    name: ci\n    if: always()\n    needs: [p, ci]\n    runs-on: x\n"
+            )
+        };
+        for skip in ["    if: github.ref == 'x'\n", "    needs: p\n", "    if: success()\n    needs: p\n"] {
+            let found = check_required(&text(skip), &["ci"]);
+            assert!(
+                found.iter().any(|p| p.contains("job ci posts the required check ci") && p.contains("counts as passing")),
+                "{skip}: {found:?}"
+            );
+        }
+        for runs in ["", "    if: always()\n    needs: p\n"] {
+            assert_eq!(check_required(&text(runs), &["ci"]), Vec::<String>::new(), "{runs}");
+        }
     }
 
     const JOBS_OLD: &str = "\
