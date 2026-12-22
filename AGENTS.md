@@ -24,7 +24,7 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
   in. The token goes through the environment, never an argument. It also makes the writes `explain-issue` is run for
   (label, issue create/edit/comment/close), through `gh` only.
-- `src/workflows.rs`: whether a required check always reports, parsed as YAML (which required checks a workflow's
+- `src/workflows.rs`: whether a required check always reports, in a merge queue too when asked, parsed as YAML (which required checks a workflow's
   jobs post, a matrix's expanded as GitHub's runner names its jobs, and which jobs' check names it can't read), and
   which jobs an edit to a workflow touches (`jobs_touched`). Pure: text in, problems out; what it cannot read is an
   error.
@@ -62,7 +62,8 @@ CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-ru
 zizmor, shellcheck and typos. `ci` is the one check to require.
 
 `ci-verdict workflows` runs in CI's `policy` job with the pinned release, so a workflow that could lose its required
-check fails CI; this is why this repository's `ci.yml` triggers on `merge_group`.
+check fails CI. 0.4.3 always asks for a `merge_group` trigger, which `ci.yml` has; a later release asks only with
+`--merge-queue`, which 0.4.3 doesn't know. Once `binary.json` pins that release, add the option in `policy`.
 
 ## Releasing
 

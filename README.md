@@ -189,15 +189,16 @@ ci-verdict result --plan plan.json --needs needs.json >> "$GITHUB_STEP_SUMMARY"
 skipped is red, so a typo in a job's condition can't pass as green. A job the plan doesn't name was never asked for: it is
 green when it succeeded or was skipped, such as a bookkeeping job, or one with an `if:` of its own. Whatever the plan says, a
 job that failed or was cancelled is red, and so is one with an empty result or one GitHub doesn't name; an entry of `needs`
-with no `result` at all is exit 2.
+with no `result` at all, or not written as an object, is exit 2.
 
 `gate` is the plan-less version of that check, the drop-in for the script a workflow's one required job runs instead:
 red if any job it needs failed or was cancelled, or if a `*_dispatch` ran no job at all (every job skipped — a
 misspelled name, or a job that only runs on a pull request). A skipped job is otherwise fine, for a dispatch that ran a
 subset or a pull-request-only job on main. Green needs every job to have succeeded or been skipped: a job with no
 result (a misspelled key such as `Result` is none), an empty one or any other (`timed_out`) is exit 2, with a line on stderr naming the
-job and the result, and so is an empty `needs` (`{}`), on every event, since the job that runs the gate then needs
-nothing. Red wins over exit 2. That is the deliberate difference from `result`, which judges
+job and the result. A job or a result written as anything else, such as a list (`["success"]`), is exit 2 too, as `needs` that can't be
+read, even beside a job that failed. So is an empty `needs` (`{}`), on every event, since the job that runs the gate then needs
+nothing. Otherwise red wins over exit 2. That is the deliberate difference from `result`, which judges
 against a plan and is red for a planned job that skipped; `gate` has no plan to judge against.
 
 ```bash
@@ -219,15 +220,20 @@ above; then the summary's head says `can't tell`.
 `.github/workflows` (give `--dir` for another directory), parses each as YAML, and for every workflow with a
 job posting a required check — the job's `name:` if set, else its id, for each `--required` name (repeatable,
 default `ci`) — it names each way the check could fail to report, or report green when a job it needed failed:
-the workflow must run on `pull_request` and `merge_group`, neither filtered by `paths:` or `paths-ignore:`, and
-a `types:` on `pull_request` must keep `opened`, `synchronize` and `reopened`; with `needs:`, the job's `if:`
+the workflow must run on `pull_request`, and with `--merge-queue` on `merge_group`, neither filtered by `paths:` or
+`paths-ignore:` where it is written, and a `types:` on `pull_request` must keep `opened`, `synchronize` and `reopened`; with `needs:`, the job's `if:`
 must be `always()` or `!cancelled()` (also as `${{ always() }}`), and without `needs:` it must have no `if:` at
-all, since a skipped check counts as passing; its `continue-on-error:` must be absent or `false`; and it must
+all, since a skipped check counts as passing; its `continue-on-error:` must be absent or `false`, also for the one job of a matrix it is judged for (below); and it must
 need every other job of the workflow, every name in its `needs:` being a job of that workflow. A job
 deliberately left out is listed with `--outside <workflow>:<job>` (repeatable), with its reason where it is
 left out; an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no
 required check is left alone. Each problem is one line on stderr, `ci-verdict workflows: <problem>`, and the
-exit code is 1; nothing to say is 0, and a directory or workflow that cannot be read or parsed is 2.
+exit code is 1; no problem is 0, and a directory or workflow that cannot be read or parsed is 2.
+
+Give `--merge-queue` when the repository has a merge queue, or is to get one: a required check of a workflow that doesn't run
+on `merge_group` never comes there, so the queue can't merge. The command reads only files, and they don't say whether there is
+a queue. So without the option such a workflow is no problem, and one line on stderr that starts with
+`ci-verdict workflows: not checked: merge_group` names it. It changes no exit code, and it isn't printed when a workflow can't be read.
 
 A job with a `strategy:` matrix posts one check for each job the matrix makes, and is judged for each of them
 that is required. The command makes them as GitHub's runner does: every combination of the values of the
@@ -240,6 +246,11 @@ entry of its own shows all its values, and an empty string is left out. Numbers 
 so `0x10` is `16`. GitHub skips a job before it expands the job's matrix, and then posts one skipped check, by the
 job's `name:` as written (`${{ matrix.os }} / test`) or its id. So a matrix job that can be skipped, by its `if:`
 or by a failed need, is judged for that name too.
+
+A `continue-on-error: ${{ matrix.<key> }}` is judged for each job by its own value: `false` is fine, and `true` is a problem. If
+several jobs post the same name, one `true` is enough. Any other value (`'false'` in quotes is text, and GitHub takes only a boolean), a job
+without the key, a matrix that can't be expanded, and any other expression with `matrix` in it (`${{ matrix.x || false }}`) are exit 2: a line
+says it can't tell whether a failure would fail the run. An expression without the matrix counts as a problem, since it can be true.
 
 A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
 for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from
@@ -306,9 +317,12 @@ file paths, line numbers, error codes and names made of letters, digits and `_` 
 A pull request can be green and still break main. To see how, add what GitHub knows about the pull requests:
 
 ```bash
-gh pr list --state merged --limit 100 --json number,mergeCommit,statusCheckRollup > prs.json
+gh pr list --state merged --limit 60 --json number,mergeCommit,statusCheckRollup > prs.json
 ci-verdict main --base <last green sha> --log rust=rust.log --prs prs.json
 ```
+
+With `--limit 100`, GitHub answered HTTP 504 for three of the five repositories it was tried on, and with 60 for none ([#95](https://github.com/tinkworks/ci-verdict/issues/95)). If
+it still does, ask for fewer.
 
 Each merge then says what the failed job did on its pull request, and names the other merges that run can't have had, and
 the one that added a function with the name of the failed test if that came later. There
@@ -447,7 +461,7 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 | --- | --- |
 | 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:` from a matrix it can't tell, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 

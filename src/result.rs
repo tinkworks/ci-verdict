@@ -3,14 +3,45 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use serde::Deserialize;
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::Plan;
 
 /// How a job ended: one entry of GitHub's `needs`, whose `outputs` don't matter here.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     result: String,
+}
+
+/// From an object with one `result`. Written out, as serde's own takes a list for the struct too: `["success"]` would be
+/// a result.
+impl<'de> Deserialize<'de> for Job {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JobVisitor;
+
+        impl<'de> Visitor<'de> for JobVisitor {
+            type Value = Job;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with the job's result")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Job, A::Error> {
+                let mut result: Option<String> = None;
+                while let Some(key) = access.next_key::<String>()? {
+                    if key != "result" {
+                        access.next_value::<IgnoredAny>()?;
+                    } else if result.replace(access.next_value()?).is_some() {
+                        return Err(A::Error::duplicate_field("result"));
+                    }
+                }
+                result.map(Job::new).ok_or_else(|| A::Error::missing_field("result"))
+            }
+        }
+
+        deserializer.deserialize_map(JobVisitor)
+    }
 }
 
 impl Job {
@@ -130,6 +161,23 @@ mod tests {
         ] {
             let (green, summary) = judge_json(needs);
             assert!(!green && summary.contains(says), "{needs}: {summary}");
+        }
+    }
+
+    /// #104, for `result`: a list was read as the job's fields in order, so `["success"]` was green.
+    #[test]
+    fn a_job_that_is_not_an_object_with_one_result_is_refused() {
+        for entry in [
+            r#"["success"]"#,
+            "[]",
+            r#""success""#,
+            "null",
+            "{}",
+            r#"{"result":null}"#,
+            r#"{"result":["success"]}"#,
+            r#"{"result":"failure","result":"success"}"#,
+        ] {
+            assert!(serde_json::from_str::<BTreeMap<String, Job>>(&format!(r#"{{"rust":{entry}}}"#)).is_err(), "{entry}");
         }
     }
 

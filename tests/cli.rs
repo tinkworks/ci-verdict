@@ -1764,7 +1764,7 @@ fn workflows_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
     root
 }
 
-/// This repository's own `ci` shape, with a `merge_group` trigger its `ci.yml` has not got yet.
+/// This repository's own `ci` shape, in short.
 const CI_SHAPE: &str = "\
 on:
   push:
@@ -1812,10 +1812,59 @@ fn workflows_names_each_problem_and_a_dropped_need_turns_it_red() {
         "workflows_files",
         &[("a.yaml", bad), ("b.txt", bad), ("c.yml", "on: [pull_request, merge_group]\njobs:\n  ci:\n    runs-on: x\n")],
     );
-    let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path")]);
+    let (code, _, err) = ci_verdict_err(&dir, &["workflows", "--merge-queue", "--dir", dir.to_str().expect("path")]);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("a.yaml posts") && !err.contains("b.txt"), "{err}");
     assert!(err.lines().all(|line| line.starts_with("ci-verdict workflows: ")), "{err}");
+}
+
+/// #95: without a merge queue no false finding, and with one the option finds it; the exit code and one line say which.
+#[test]
+fn workflows_asks_for_merge_group_only_with_a_merge_queue() {
+    let plain = "on:\n  pull_request:\njobs:\n  ci:\n    runs-on: x\n";
+    let other = "on:\n  pull_request:\njobs:\n  lint:\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_no_queue", &[("a.yml", plain), ("b.yaml", plain), ("c.yml", CI_SHAPE), ("d.yml", other)]);
+    let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
+    let note = "ci-verdict workflows: not checked: merge_group, which these workflows with a required check don't run on: a.yml, b.yaml. In a merge queue the check would never come: if this repository has one, give --merge-queue\n";
+    assert_eq!(at(&[]), (Some(0), String::new(), note.to_owned()));
+    let (code, out, err) = at(&["--merge-queue"]);
+    assert_eq!((code, out.as_str(), err.lines().count()), (Some(1), "", 2), "{err}");
+    for file in ["a.yml", "b.yaml"] {
+        assert!(err.contains(&format!("{file} posts the required check ci but doesn't run on merge_group: in a merge queue")), "{err}");
+    }
+    assert!(!err.contains("not checked"), "{err}");
+    // The line comes beside a problem and beside a check nobody posts, and changes neither code.
+    let (code, _, err) = at(&["--outside", "a.yml:ghost"]);
+    assert!(code == Some(1) && err.ends_with(note), "{err}");
+    let (code, _, err) = at(&["--required", "ci", "--required", "tset"]);
+    assert!(code == Some(2) && err.ends_with(note), "{err}");
+    // Nothing was left out where every workflow with a required check runs on merge_group.
+    let dir = workflows_dir("workflows_queue_ready", &[("c.yml", CI_SHAPE), ("d.yml", other)]);
+    for args in [&["workflows"][..], &["workflows", "--merge-queue"]] {
+        assert_eq!(
+            ci_verdict_err(&dir, &[args, &["--dir", dir.to_str().expect("path")]].concat()),
+            (Some(0), String::new(), String::new())
+        );
+    }
+}
+
+/// #104: exit 0, 1 or 2 by the value that the matrix gives the job with the required check.
+#[test]
+fn workflows_judges_continue_on_error_by_the_matrix_value() {
+    let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: test ${{ matrix.v }}\n    continue-on-error: ${{ matrix.may_fail }}\n    strategy:\n      matrix:\n        include:\n          - {v: a, may_fail: false}\n          - {v: b, may_fail: true}\n          - {v: c}\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_lenient", &[("w.yml", text)]);
+    for (required, code, says) in [
+        (&["test a"][..], 0, ""),
+        (&["test b"], 1, "its failure wouldn't fail the run"),
+        (&["test c"], 2, "can't tell whether a failure of job test, which posts the required check test c, would fail the run"),
+        (&["test a", "test b", "test c"], 2, "wouldn't fail the run"),
+    ] {
+        let mut args = vec!["workflows", "--dir", dir.to_str().expect("path")];
+        args.extend(required.iter().flat_map(|name| ["--required", name]));
+        let (got, out, err) = ci_verdict_err(&dir, &args);
+        assert_eq!((got, out.as_str(), err.is_empty()), (Some(code), "", code == 0), "{required:?}: {err}");
+        assert!(err.contains(says), "{required:?}: {err}");
+    }
 }
 
 #[test]
@@ -1846,7 +1895,7 @@ fn workflows_cannot_decide_without_workflows_to_read() {
 #[test]
 fn workflows_required_and_outside_come_from_the_command_line() {
     // A check that is not the default `ci`.
-    let gate = "on:\n  pull_request:\njobs:\n  gate:\n    runs-on: x\n";
+    let gate = "on:\n  push:\njobs:\n  gate:\n    runs-on: x\n";
     let dir = workflows_dir("workflows_gate", &[("w.yml", gate)]);
     let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
     let (code, _, err) = at(&[]);
@@ -1992,6 +2041,7 @@ fn workflows_help_gives_the_exit_codes() {
         "2 a directory or workflow can't be read",
         "misspelled name",
         "can't be told",
+        "`not checked:` changes no exit code",
     ] {
         assert!(codes.contains(part), "no {part:?} in: {out}");
     }
@@ -3054,6 +3104,18 @@ fn gate_can_not_tell_a_missing_or_unknown_result_or_no_job() {
             assert_eq!((code, err.as_str()), (Some(2), says), "{needs} on {event}: {out}");
             assert!(out.starts_with("## ci: can't tell at 222222222\n") && !out.contains("::error"), "{needs} on {event}: {out}");
         }
+    }
+    // #104: an entry that is a list isn't GitHub's, nor is a result that is one; `result` refuses them too.
+    let plan = world.root.join("plan-104.json");
+    std::fs::write(&plan, r#"{"checks":{"rust":{"run":true,"why":"x"}}}"#).expect("write");
+    for needs in [r#"{"rust":["success"]}"#, r#"{"rust":{"result":["success"]}}"#] {
+        let (code, out, err) = gate_run(&world, &["gate", "--event", "pull_request", "--sha", &sha], &[("NEEDS", needs)]);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{needs}: {err}");
+        assert!(err.contains("isn't GitHub's toJSON(needs)") && err.contains("job rust: "), "{needs}: {err}");
+        let file = world.root.join("needs-104.json");
+        std::fs::write(&file, needs).expect("write");
+        let args = ["result", "--plan", plan.to_str().expect("path"), "--needs", file.to_str().expect("path")];
+        assert_eq!(gate_run(&world, &args, &[]).0, Some(2), "{needs}");
     }
     let (code, out, err) =
         gate_run(&world, &["gate", "--event", "pull_request", "--sha", &sha], &[("NEEDS", r#"{"a":{"result":"failure"},"b":{}}"#)]);
