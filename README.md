@@ -48,6 +48,9 @@ nothing in the config covers turns on every check, and so does a change to the c
 `paths:` filter or `.gitignore`, is an error rather than a name that matches nothing; for a name that does start with
 `!`, write `\!`.
 
+Git names a submodule, or a link to a folder, and not the files in it. So a change of `vendor/lib` that is one of these also
+runs every check with a pattern that could match a file below it, such as `vendor/lib/**` or `**/*.rs`.
+
 To make sure every file has a rule, add `strict = true` at the top of the config. A changed file that no pattern covers
 is then exit 2, and the message names it. A change to the config checks every file in the repository, so turning
 `strict` on lists all that still need a rule. An `always` check is not a rule. A deleted file and the config itself need
@@ -77,11 +80,13 @@ contains = ["cfg(loom)", "[target.'cfg(loom)'.dev-dependencies]"]
 
 `contains` is an additional, independent trigger, not gated by `paths`: the check runs when a changed file's
 contents hold a substring, whatever its path. The library's `Config::plan` sees paths only, so a `contains`
-check runs there; the command reads the changed files as they are at `--head` (`HEAD` if not given), from git's
-object store whatever is checked out, or in the work tree for `--paths`. When two commits are compared, a
-file is read up to 1 MiB: a larger, unreadable or non-UTF-8 file, a link or a submodule counts as maybe
-containing one, so the check runs; a deleted file holds nothing; and a file whose name isn't UTF-8 is read
-too. With `--paths`, a link is read through to its target, as before, and a name that isn't UTF-8 is exit 2.
+check runs there; the command reads the changed files as they are at `--base` and at `--head` (`HEAD` if not given),
+from git's object store whatever is checked out, so taking the last `cfg(loom)` out of a file, or deleting the file,
+runs the check too. With `--paths` it reads the work tree, where a deleted file holds nothing. A
+file is read up to 1 MiB. A larger or unreadable file, one that isn't UTF-8 or has a NUL in it, a Git LFS pointer,
+a link or a submodule counts as maybe
+containing one, so the check runs; and a file whose name isn't UTF-8 is read
+too. With `--paths`, a link is read through to its target, and a name that isn't UTF-8 is exit 2.
 `contains` covers no
 path: it is no rule for `strict`, and stops no file from running everything.
 
@@ -96,11 +101,11 @@ paths = ["ci/tools.txt", "scripts/verify.sh", "Cargo.lock"]   # optional: change
 
 At most one check may set `kani`, and not with `always`, `crates` or `contains`. `plan` finds the harness
 crates in the checkout, or in the tree of `--head` when that isn't the checkout's — a crate under `crates/` or
-`apps/` with a line under its `src/` that holds `cfg(` or `cfg_attr(` and later the word `kani` (`#[cfg(kani)]`,
-`#[cfg_attr(kani, kani::proof)]` and their nested forms), or the attribute `kani::proof` or
-`kani::proof_for_contract` under any condition — and runs the check for every one of them when a `paths` file
+`apps/` with a file under its `src/` that has a `cfg(…)` or `cfg_attr(…)` with the word `kani`, the path `kani::proof` or
+`kani::proof_for_contract`, or an import such as `use kani::*;`, or that uses a macro which a crate here defines with one of these in
+it — and runs the check for every one of them when a `paths` file
 changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
-`false`. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
+`false`. Links are followed, and a macro from another repository isn't seen: name `kani` where it is used. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
 covers no path beyond its `paths`, as `contains` does not.
 
 `kani` prints the same list on its own, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`:
@@ -111,6 +116,9 @@ ci-verdict kani --paths list                 # classify these paths, whatever th
 ci-verdict kani --all                        # every harness crate
 ```
 
+A change to the config, a `full` path and a path that nothing covers need every harness crate, as they run everything in
+`plan`, and `--base` is read as in `plan` (see Limits).
+
 The event is `--event`, else `$EVENT`: a pull request and the merge queue run none, a `*_dispatch` runs
 every harness crate, a push classifies its diff (a rename counts at its old path too), and anything else
 runs none.
@@ -118,7 +126,8 @@ runs none.
 In commits mode, a change to a workflow file is scoped to the job asking, when GitHub names that job
 (`$GITHUB_JOB`) and its workflow (`$GITHUB_WORKFLOW_REF`): an edit outside the job's block, and the blocks
 it transitively `needs:`, is not its input, and the reason is said on stderr. If that was the only change,
-only the always checks run. Jobs that read workflow files themselves are listed in the top-level
+only the always checks run. An edit to a job that calls another workflow with `uses:` is an input of every job, since
+the jobs of the called workflow run under ids of their own. Jobs that read workflow files themselves are listed in the top-level
 `workflow_readers` setting and are never scoped. When the two versions can't be compared — a workflow
 added or deleted, anything outside `jobs:` changed, or text that can't be read as a workflow — the file
 is an input of every job, as it always is with `--paths` and `--all`. A strict config is checked before
@@ -414,12 +423,12 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 
 ## Limits
 
-- A command may take 10 million steps, and 4096 more for each byte of the paths it looks at, at most 256 million. They are
+- A command may take 10 million steps, and 4096 more for each byte of the paths it looks at, at most 128 million. They are
   for the whole command: the plan, the strict check and every path of `--each` share them. Past them everything runs, the rest
   of `--each` too, and a strict config is exit 2, as it can't tell whether every file has a rule. Each byte of a path takes
   one for each place in the patterns that the path can still be at: a few, or about 3,400 for 1,000 patterns that each
-  start with `**/`, unless a pattern is made to be slow. On an Apple M3 Max (2026-12-21, release build), 256 million
-  steps take 0.75 s, and mek's and tot's configs plan 100,000 made-up paths of 37 bytes in 0.2 and 0.3 s:
+  start with `**/`, unless a pattern is made to be slow. On an Apple M3 Max (2026-12-21, release build), 128 million
+  steps take 0.5 s with other work going on, so a runner half as fast still answers within a second, and mek's and tot's configs plan 100,000 made-up paths of 37 bytes in 0.2 and 0.3 s:
   `ci-verdict plan --paths <list> --config <config> --check rust`.
 - A config can have 1000 checks, patterns and crates, and 64 kB of them.
 - `crates` reads the manifests of the checkout. If `--head` names other files than those of `HEAD`, it is exit 2.
@@ -429,6 +438,12 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
   this change: a file both sides changed the same way then counts as unchanged, since it is the same at `--base` and
   `--head`. A config that differs between them runs everything. Workflow changes aren't scoped to a
   job's blocks when `--head` is behind.
+- `--base` has to be a commit whose checks passed. After a forced push, the commit that was pushed over is one, and the merge
+  base may never have run. So in a GitHub run for a push (`$GITHUB_EVENT_NAME`), a `--base` that is the push's `before` in
+  `$GITHUB_EVENT_PATH` is compared itself, and also any `--base` if that file doesn't say. Elsewhere the command can't
+  tell: don't give `--base` a commit that was pushed over.
+- A file that a link leads to changes under its own name. `plan` doesn't look for the links to it, so the path of the
+  target needs a rule of its own.
 - `workflows` parses each workflow as YAML; a workflow the parser refuses — malformed, or with an alias to
   nothing in a field it judges — is exit 2, never a pass.
 

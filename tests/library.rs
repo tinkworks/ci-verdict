@@ -96,7 +96,7 @@ fn too_much_to_look_at_runs_everything() {
 
 /// #85: a config at the entry limit, of patterns that each start with `**/`, ran everything past 82 paths of 36 bytes.
 #[test]
-fn a_thousand_slow_patterns_plan_a_thousand_paths() {
+fn a_thousand_slow_patterns_plan_hundreds_of_paths() {
     let mut text = String::new();
     for check in 0..10 {
         text += &format!("[check.c{check}]\npaths = [");
@@ -107,7 +107,7 @@ fn a_thousand_slow_patterns_plan_a_thousand_paths() {
     }
     let config = Config::parse(&text).expect("parse");
     // c9's patterns match none of them.
-    let changed: Vec<String> = (0..1000).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect();
+    let changed: Vec<String> = (0..700).map(|i| format!("d{}x{}/abc/src/defgh/file{i:07}ab.rs", i % 9, i % 99)).collect();
     let plan = config.plan(&changed);
     for (name, check) in &plan.checks {
         let want = if name == "c9" {
@@ -140,6 +140,55 @@ fn the_steps_are_for_every_path_of_a_command() {
     assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
 }
 
+/// A submodule changes under its own name, and a pattern for the files in it doesn't match that.
+#[test]
+fn a_path_that_stands_for_a_folder_counts_for_the_files_in_it() {
+    let text = "full = ['*/lib/build.sh']\nnothing = ['vendor/*', 'docs/*']\n[check.lib]\npaths = ['vendor/lib/**']\n\
+        [check.rust]\npaths = ['**/*.rs']\n[check.web]\npaths = ['web/**']\n[check.kani]\nkani = true\npaths = ['docs/k/*']\n";
+    let config = Config::parse(text).expect("parse");
+    let plan = |path: &str, folder: bool| {
+        let mut steps = config.steps(&[path]);
+        steps.stand_for_folders(folder.then(|| path.to_owned()));
+        let plan = steps.plan_with_contents_and_kani(&[path.to_owned()], &|_| None, &["x".to_owned()]);
+        plan.checks.into_iter().filter(|(_, c)| c.run).map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    assert_eq!(plan("vendor/lib", false), [""; 0]);
+    assert_eq!(plan("vendor/lib", true), ["kani", "lib", "rust", "web"], "it can hold a file that needs every check");
+    assert_eq!(plan("vendor/other", true), ["rust"]);
+    assert_eq!(plan("docs/k", true), ["kani", "rust"]);
+    let mut steps = config.steps(&["docs/k"]);
+    steps.stand_for_folders(["docs/k".to_owned()]);
+    assert_eq!(steps.kani_crates(&["docs/k".into()], &["x".into()]), ["x"]);
+}
+
+/// `kani_crates` names the crates that a plan's `kani` check is for, so it can't be empty where that check runs.
+#[test]
+fn what_runs_everything_runs_every_harness() {
+    let text = "full = ['ci/**']\nnothing = ['docs/**', 'crates/**', 'apps']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n";
+    let config = Config::parse(text).expect("parse");
+    let harness = ["a".to_owned(), "b".to_owned()];
+    for (path, want) in [
+        ("ci/x", &["a", "b"][..]),
+        ("unknown", &["a", "b"]),
+        ("docs//x", &["a", "b"]),
+        ("Cargo.lock", &["a", "b"]),
+        ("docs/x", &[]),
+        ("crates/a/src/lib.rs", &["a"]),
+        ("crates/c/src/lib.rs", &[]),
+        // A link or a submodule in the place of a crate, its `src/` or all of them; git names no other folder.
+        ("crates/a", &["a"]),
+        ("crates/b/src", &["b"]),
+        ("apps", &["a", "b"]),
+        ("crates/a/Cargo.toml", &[]),
+    ] {
+        let changed = [path.to_owned()];
+        assert_eq!(config.kani_crates(&changed, &harness), want, "{path}");
+        let plan = config.plan_with_contents_and_kani(&changed, &|_| None, &harness);
+        assert_eq!(plan.checks["kani"].run, !want.is_empty(), "{path}: {plan:?}");
+        assert!(want.is_empty() || config.plan(&changed).checks["kani"].run, "{path}, without the harness crates");
+    }
+}
+
 #[test]
 fn a_reason_shows_a_long_path_only_in_part() {
     let config = Config::new(settings(r#"{"full": ["f*"], "check": {"a": {"paths": ["a*"]}}}"#)).expect("new");
@@ -169,24 +218,41 @@ fn a_config_that_costs_too_much_is_refused() {
     assert!(Config::parse(&format!("check.{}b = 1", "a.".repeat(100_000))).is_err());
 }
 
-#[test]
-fn a_slow_pattern_ends() {
-    let patterns = [format!("*a{}", "?".repeat(60_000)), format!("*a{}", "?".repeat(20)), "*a".repeat(30_000), "{a?,*b}".repeat(8000)];
+/// A short path is looked at with this pattern. A long one brings many steps, and they end all the same, at 128 million. A
+/// pattern that stays at few places however long the path is needs a longer one.
+fn ends(pattern: &str, len: usize) {
     let path = |len: usize| (0..len).map(|i| if i * 7919 % 13 < 6 { 'a' } else { 'c' }).collect::<String>();
-    for pattern in &patterns {
-        let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
-        settings.full = vec![pattern.clone()];
-        assert!(!Config::new(settings).expect("new").plan(&[path(15)]).checks["a"].run, "a short path is looked at");
-    }
-    // A long path brings many steps, and they end all the same: at 256 million.
     let mut settings = settings(r#"{"nothing": ["**"], "check": {"a": {"paths": ["b"]}}}"#);
-    settings.full = vec![patterns[0].clone()];
+    settings.full = vec![pattern.to_owned()];
     let config = Config::new(settings).expect("new");
+    assert!(!config.plan(&[path(15)]).checks["a"].run, "a short path is looked at");
+    let long = path(len);
     let start = Instant::now();
-    let long = &config.plan(&[path(5_000_000)]).checks["a"];
-    assert!(long.run && long.why.contains("too long to look at"), "{}", long.why);
+    let check = &config.plan(&[long]).checks["a"];
+    assert!(check.run && check.why.contains("too long to look at"), "{}", check.why);
     // A few seconds in a debug build. Without the limit it is minutes, also in a release build.
-    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+}
+
+// A test each, so that they run side by side.
+#[test]
+fn a_slow_pattern_of_many_places_ends() {
+    ends(&format!("*a{}", "?".repeat(60_000)), 1_000_000);
+}
+
+#[test]
+fn a_slow_pattern_of_twenty_places_ends() {
+    ends(&format!("*a{}", "?".repeat(20)), 20_000_000);
+}
+
+#[test]
+fn a_slow_pattern_of_many_stars_ends() {
+    ends(&"*a".repeat(30_000), 1_000_000);
+}
+
+#[test]
+fn a_slow_pattern_of_many_alternates_ends() {
+    ends(&"{a?,*b}".repeat(8000), 20_000_000);
 }
 
 #[test]

@@ -108,7 +108,8 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
 /// The jobs of a workflow that an edit from `old` to `new` is an input of: a job whose parsed mapping
 /// differs between the two versions, or that one version lacks, and every job that transitively
 /// `needs:` one of those (the `needs:` of both versions). `None` -- an input of every job -- when
-/// anything outside `jobs:` differs, or when either text can't be read as one workflow. The
+/// anything outside `jobs:` differs, when a job it touches calls another workflow, or when either text
+/// can't be read as one workflow. The
 /// comparison is of what the YAML means, so a comment, a quoting or the order of jobs is no edit.
 pub(crate) fn jobs_touched(old: &str, new: &str) -> Option<BTreeSet<String>> {
     let (old, new) = (parsed_workflow(old)?, parsed_workflow(new)?);
@@ -127,10 +128,17 @@ pub(crate) fn jobs_touched(old: &str, new: &str) -> Option<BTreeSet<String>> {
             }
         }
         if added.is_empty() {
-            return Some(touched);
+            // The jobs of a workflow that a job calls run under their own ids, which this text doesn't have.
+            let calls = touched.iter().any(|id| old.calls.contains(id) || new.calls.contains(id));
+            return (!calls).then_some(touched);
         }
         touched.extend(added);
     }
+}
+
+/// Whether the workflow `text` has the job `job`.
+pub(crate) fn has_job(text: &str, job: &str) -> bool {
+    parsed_workflow(text).is_some_and(|w| w.jobs.contains_key(job))
 }
 
 /// What `explain` needs to judge one job of a workflow: why it cannot be rerun as written, if
@@ -204,6 +212,8 @@ struct Parsed {
     outside: String,
     jobs: BTreeMap<String, String>,
     needs: BTreeMap<String, Vec<String>>,
+    /// The jobs that call another workflow, with `uses:`.
+    calls: BTreeSet<String>,
 }
 
 /// `text` read as one workflow, or `None` for anything that can't be read as one.
@@ -224,7 +234,7 @@ fn parsed_workflow(text: &str) -> Option<Parsed> {
         }
     }
     outside.sort();
-    let (mut jobs, mut needs) = (BTreeMap::new(), BTreeMap::new());
+    let (mut jobs, mut needs, mut calls) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
     if let Some(jobs_node) = field(&top, "jobs")
         && !is_null(jobs_node)
     {
@@ -238,13 +248,16 @@ fn parsed_workflow(text: &str) -> Option<Parsed> {
                 None => Vec::new(),
                 Some(node) => name_list("", node, "its needs", false).ok()?,
             };
+            if field(&fields, "uses").is_some() {
+                calls.insert(id.clone());
+            }
             if jobs.insert(id.clone(), canonical(job_node)?).is_some() {
                 return None;
             }
             needs.insert(id, job_needs);
         }
     }
-    Some(Parsed { outside: outside.join(","), jobs, needs })
+    Some(Parsed { outside: outside.join(","), jobs, needs, calls })
 }
 
 /// `s` with its length in front, so two different values can't read as one when canonical texts are
@@ -861,6 +874,19 @@ jobs:
         assert_eq!(touched(JOBS_OLD, &format!("{JOBS_OLD}  extra:\n    runs-on: x\n")), set(&["extra"]));
         let removed = JOBS_OLD.replacen("  lint:\n    runs-on: x\n    steps:\n      - run: b\n", "", 1);
         assert_eq!(touched(JOBS_OLD, &removed), set(&["ci", "lint"]));
+    }
+
+    /// `$GITHUB_JOB` in a called workflow is a job of that one, while `$GITHUB_WORKFLOW_REF` still names the caller.
+    #[test]
+    fn an_edit_to_a_job_that_calls_a_workflow_touches_every_job() {
+        let old = format!("{JOBS_OLD}  call:\n    needs: lint\n    uses: ./.github/workflows/w.yml\n");
+        let edit = |from: &str, to: &str| old.replacen(from, to, 1);
+        assert_eq!(touched(&old, &edit("w.yml\n", "w.yml\n    with:\n      a: b\n")), None);
+        assert_eq!(touched(&old, &edit("  lint:\n", "  lint:\n    timeout-minutes: 5\n")), None, "what it needs changed");
+        assert_eq!(touched(&old, JOBS_OLD), None);
+        assert_eq!(touched(JOBS_OLD, &old), None);
+        assert_eq!(touched(&old, &edit("  ci:\n", "  ci:\n    timeout-minutes: 5\n")), set(&["ci"]));
+        assert!(has_job(&old, "call") && !has_job(&old, "w") && !has_job("nope", "nope"));
     }
 
     #[test]

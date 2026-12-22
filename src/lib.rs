@@ -24,9 +24,9 @@
 //!
 //! The paths, and the config too, can come from a pull request. Nothing in them can end the process, and there are limits:
 //! [`Config::new`] refuses a config of more than 64 kB or 1000 entries, and [`Config::plan`] runs every check for a change that
-//! takes more than 10 million steps and 4096 for each byte of its paths, at most 256 million ([`Steps`] shares them among
-//! the plans of one command). On an Apple M3 Max the config is at most about 40 ms of CPU (2026-12-13), and 256 million
-//! steps about 0.75 s (2026-12-21). Neither keeps a cache, so memory stays at tens of megabytes.
+//! takes more than 10 million steps and 4096 for each byte of its paths, at most 128 million ([`Steps`] shares them among
+//! the plans of one command). On an Apple M3 Max the config is at most about 40 ms of CPU (2026-12-13), and 128 million
+//! steps about 0.4 s (2026-12-21). Neither keeps a cache, so memory stays at tens of megabytes.
 //! A check's `contains` substrings and the `replay` entries count towards the config limits, and [`Config::plan_with_contents`]
 //! searches the text its `read` gives, so a caller reading files should bound what it gives. A `kani` check is judged by
 //! [`Config::plan_with_contents_and_kani`] from the harness crates a caller found; without them [`Config::plan`] runs it
