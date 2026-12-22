@@ -55,6 +55,11 @@ impl Search<'_> {
         }
     }
 
+    /// Takes back the steps that are left, and says how many.
+    pub(crate) fn take_back(&mut self) -> usize {
+        std::mem::take(&mut self.steps)
+    }
+
     /// The numbers of the patterns that match all of `path`. Nothing if the steps ran out, now or before.
     pub(crate) fn find(&mut self, path: &str) -> Option<&[usize]> {
         if self.out || self.walk(path.as_bytes()).is_none() {

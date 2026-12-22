@@ -2933,7 +2933,8 @@ fn kani_paths_classify_like_the_script() {
         ("scripts/verify.sh\n", "kani=proved\n"),
         ("Cargo.lock\n", "kani=proved\n"),
         ("crates/proved/Cargo.toml\n", "kani=\n"),
-        ("", "kani=\n"),
+        // As `plan`: without a changed file there is nothing to choose by.
+        ("", "kani=proved\n"),
     ] {
         let (code, out, err) = kani_paths(&root, stdin);
         assert_eq!((code, out.as_str(), err.as_str()), (Some(0), want, ""), "{stdin:?}");
@@ -2970,7 +2971,99 @@ fn kani_paths_classify_like_the_script() {
     let _ = std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"ci/tools.txt\n");
     let out = child.wait_with_output().expect("wait");
     assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned()), (Some(0), "kani=deep proved two\n".into()));
+    std::fs::write(root.join("ci-verdict.toml"), KANI_CONFIG.replace("'docs/**'", "'**/raw'")).expect("write");
     assert_eq!(kani_paths(&root, "crates/plain/src/raw\n").1, "kani=\n");
+}
+
+/// #97: `plan` ran its Kani check and `kani` printed an empty list, so the check ran and proved nothing.
+#[test]
+fn kani_names_every_crate_where_plan_runs_everything() {
+    let root = kani_repo("kani_everything", true);
+    // A rule for the config itself doesn't make it a file like any other.
+    let config = format!("full = ['full/**']\n{}", KANI_CONFIG.replace("'docs/**'", "'docs/**', 'ci-verdict.toml'"));
+    let two = ("apps/two/src/lib.rs", Some("#[cfg(kani)] mod proofs {}\n"));
+    commit(&root, &[("ci-verdict.toml", Some(&config)), two, ("docs/a", Some("a\n"))]);
+    git(&root, &["branch", "start"]);
+    // Both commands on the same commits or list, with the reason `plan` gives and the crates.
+    let both = |args: &[&str]| {
+        let (code, out, err) = ci_verdict_err(&root, &[&["plan", "--check", "kani"], args].concat());
+        assert_eq!((code, out.as_str()), (Some(0), "kani=true\n"), "{args:?}: {err}");
+        let (code, out, kani_err) = kani_run(&root, &[&["kani", "--event", "push"], args].concat());
+        assert_eq!(code, Some(0), "{args:?}: {kani_err}");
+        (err, out)
+    };
+    let every = |args: &[&str], why: &str| {
+        let (err, out) = both(args);
+        assert!(err.contains(why), "{args:?}: {err}");
+        assert_eq!(out, "kani=proved two\n", "{args:?}: {err}");
+    };
+    for (file, why) in [
+        ("ci-verdict.toml", "ci-verdict.toml changed, and it decides the plan"),
+        ("full/a", "full/a needs every check"),
+        ("new/file", "nothing in the config covers new/file"),
+        ("ci/tools.txt", "ci/tools.txt changed, so every crate"),
+    ] {
+        git(&root, &["reset", "-q", "--hard", "start"]);
+        commit(&root, &[(file, Some(&format!("{config}# more\n"))), ("docs/a", Some("b\n"))]);
+        every(&["--base", "HEAD^1"], why);
+        std::fs::write(root.join(".git/list"), format!("docs/a\n{file}\n")).expect("write");
+        every(&["--paths", ".git/list"], why);
+    }
+    std::fs::write(root.join(".git/list"), "").expect("write");
+    every(&["--paths", ".git/list"], "no changed files found");
+    every(&["--base", "HEAD"], "no changed files found");
+    every(&["--all"], "--all was given");
+
+    // The branch and `--base` gained the same source file since they parted, so the two don't differ in it.
+    git(&root, &["checkout", "-qB", "topic", "start"]);
+    commit(&root, &[("crates/proved/src/new.rs", Some("fn a() {}\n"))]);
+    git(&root, &["checkout", "-qB", "base", "start"]);
+    commit(&root, &[("crates/proved/src/new.rs", Some("fn a() {}\n")), ("docs/b", Some("b\n"))]);
+    let (err, out) = both(&["--base", "base", "--head", "topic"]);
+    assert_eq!(out, "kani=proved\n", "{err}");
+    // What only `--base` gained is charged for too, and its config decides as well.
+    commit(&root, &[two.0, "docs/c"].map(|file| (file, Some("#[cfg(kani)] mod more {}\n"))));
+    assert_eq!(both(&["--base", "base", "--head", "topic"]).1, "kani=proved two\n");
+    git(&root, &["checkout", "-qB", "base", "start"]);
+    commit(&root, &[("ci-verdict.toml", Some(&format!("{config}# more\n")))]);
+    every(&["--base", "base", "--head", "topic"], "differs between --base and --head");
+    git(&root, &["checkout", "-q", "--orphan", "lone"]);
+    commit(&root, &[("docs/c", Some("c\n"))]);
+    every(&["--base", "start"], "have no commit in common");
+}
+
+/// Where a strict config makes `plan` refuse the change, or it runs out of steps, `kani` names every crate.
+#[test]
+fn kani_names_every_crate_where_a_strict_plan_cannot_tell() {
+    let root = kani_repo("kani_strict", true);
+    let list = root.join(".git/list");
+    let run = |paths: &str| {
+        std::fs::write(&list, paths).expect("write");
+        let (code, _, err) = ci_verdict_err(&root, &["plan", "--check", "kani", "--paths", ".git/list"]);
+        (code, err, kani_run(&root, &["kani", "--paths", ".git/list"]).1)
+    };
+    std::fs::write(root.join("ci-verdict.toml"), format!("strict = true\n{KANI_CONFIG}")).expect("write");
+    std::fs::create_dir_all(root.join("new")).expect("mkdir");
+    std::fs::write(root.join("new/file"), "x\n").expect("write");
+    let (code, err, out) = run("new/file\n");
+    assert_eq!((code, out.as_str()), (Some(2), "kani=proved\n"), "{err}");
+
+    let config = format!("strict = true\nfull = ['{}']\nnothing = ['**']\n[check.kani]\nkani = true\n", slow_pattern());
+    std::fs::write(root.join("ci-verdict.toml"), config).expect("write");
+    // The strict check comes first and takes as many steps as the plan: between them they can run out in the plan.
+    let mut whys = [0; 3];
+    for n in [5, 10, 15, 20, 40] {
+        let (code, err, out) = run(&(0..n).map(|i| format!("d/abc/src/defgh/file{i:07}ab.rs\n")).collect::<Vec<_>>().concat());
+        let why = match code {
+            Some(0) if err.contains("no changed file needs it") => 0,
+            Some(0) if err.contains("too long to look at, so everything runs") => 1,
+            Some(2) if err.contains("the change takes too long to look at") => 2,
+            _ => panic!("{n}: {code:?} {err}"),
+        };
+        whys[why] += 1;
+        assert_eq!(out, if why == 0 { "kani=\n" } else { "kani=proved\n" }, "{n}: {err}");
+    }
+    assert!(whys.iter().all(|n| *n > 0), "{whys:?}");
 }
 
 #[test]
@@ -3621,6 +3714,54 @@ fn a_forced_push_over_a_red_commit_runs_what_that_left_undone() {
     assert_eq!(answers(&shallow, &on_top), ("rust=false\nloom=false\nkani=false\n".into(), "kani=\n".into()));
 }
 
+/// GitHub says of each push whether it was forced. A shallow clone may not show that an ordinary one is on top of `before`.
+#[test]
+fn an_ordinary_push_is_one_in_a_shallow_clone_too() {
+    let config = "nothing = ['docs/**']\n[check.rust]\npaths = ['src/**']\n[check.kani]\nkani = true\n";
+    let root = repo_of("ordinary_push", &[("ci-verdict.toml", config), ("crates/k/src/lib.rs", "#[cfg(kani)]\n")]);
+    let before = git_line(&root, &["rev-parse", "HEAD"]);
+    for text in ["a\n", "b\n", "c\n"] {
+        commit(&root, &[("docs/a", Some(text))]);
+    }
+    let after = git_line(&root, &["rev-parse", "HEAD"]);
+    let shallow = root.with_file_name("ordinary_push_shallow");
+    let _ = std::fs::remove_dir_all(&shallow);
+    let from = format!("file://{}", root.display());
+    git(&root, &["clone", "-q", "--depth", "2", &from, shallow.to_str().expect("utf-8")]);
+    git(&shallow, &["fetch", "-q", "--depth", "1", "origin", &before]);
+    let answers = |root: &Path, name: &str, more: &str| {
+        let text = format!(r#"{{"before":"{before}"{more}}}"#);
+        let plan = in_event(root, &["plan", "--check", "rust", "--base", &before], name, Some(&text)).1;
+        (plan, in_event(root, &["kani", "--event", "push", "--base", &before], name, Some(&text)).1)
+    };
+    let (nothing, all) = (("rust=false\n".to_owned(), "kani=\n".to_owned()), ("rust=true\n".to_owned(), "kani=k\n".to_owned()));
+    let ordinary = format!(r#","forced":false,"after":"{after}""#);
+    for (name, more, want) in [
+        ("push", ordinary.as_str(), &nothing),
+        ("push", r#","forced":false"#, &nothing),
+        ("push", r#","forced":true"#, &all),
+        ("push", "", &all),
+        ("push", r#","forced":"false""#, &all),
+        // It says nothing about another commit than the one checked out.
+        ("push", &format!(r#","forced":false,"after":"{before}""#), &all),
+        // A pull request's event doesn't say.
+        ("pull_request", &format!(r#","after":"{after}""#), &all),
+    ] {
+        assert_eq!(answers(&shallow, name, more), *want, "{name} {more}");
+        assert_eq!(answers(&root, name, more), nothing, "a full clone shows it: {name} {more}");
+    }
+    // Where git can tell, it is git that is believed.
+    git(&root, &["checkout", "-q", "--orphan", "lone"]);
+    commit(&root, &[("docs/b", Some("b\n"))]);
+    git(&root, &["reset", "-q", "--hard", &before]);
+    commit(&root, &[("src/a", Some("a\n"))]);
+    let red = git_line(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["reset", "-q", "--hard", &before]);
+    commit(&root, &[("docs/b", Some("b\n"))]);
+    let text = format!(r#"{{"before":"{red}","forced":false}}"#);
+    assert_eq!(in_event(&root, &["plan", "--check", "rust", "--base", &red], "push", Some(&text)).1, "rust=true\n");
+}
+
 /// In neither case is a workflow scoped to the job's blocks, and a strict config sees the files of both comparisons.
 #[test]
 fn a_forced_push_scopes_no_workflow_and_stays_strict() {
@@ -3752,13 +3893,13 @@ fn edit(files: &mut Files, random: &mut dyn FnMut(usize) -> usize) {
 type Needed = (Vec<&'static str>, Vec<&'static str>);
 
 /// The checks that a comparison needs in which these files differ, with `head` the files as they are now: every one where
-/// none differs. And the crates with a harness that it needs, for which none is none.
+/// none differs. And the crates with a harness that it needs.
 fn needed(touched: &[&str], head: &Files) -> Needed {
     let lock = touched.contains(&"Cargo.lock");
     let crates = harnesses(head).into_iter().filter(|(_, src)| lock || touched.iter().any(|path| path.starts_with(src)));
     let crates: Vec<&str> = crates.map(|(name, _)| name).collect();
     if touched.is_empty() || touched.contains(&"ci-verdict.toml") || touched.contains(&"new/file") {
-        return (JUDGED.to_vec(), crates);
+        return (JUDGED.to_vec(), harnesses(head).into_iter().map(|(name, _)| name).collect());
     }
     let mut checks = Vec::new();
     for path in touched {
@@ -3786,47 +3927,45 @@ fn harnesses(head: &Files) -> Vec<(&'static str, &'static str)> {
     crates.into_iter().filter(|(_, src)| head.iter().any(|(path, text)| path.starts_with(src) && text.contains("kani"))).collect()
 }
 
-/// The checks, and the crates with a harness: first those that the version before #92 ran for these two commits, then those
-/// that a forced push over `base` adds.
-fn expected(history: &History, base: usize, head: usize, pushed: bool) -> (Needed, Needed) {
+/// The checks that these two commits need, and then those that a forced push over `base` adds; and the crates with a harness.
+fn expected(history: &History, base: usize, head: usize, pushed: bool) -> (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>) {
     let (at_base, at_head) = (&history.files[base], &history.files[head]);
     let forks = history.forks(base, head);
     let differ =
         |from: usize| -> Vec<&str> { PLACES.into_iter().filter(|path| history.files[from].get(path) != at_head.get(path)).collect() };
-    // The version before: `plan` compares with the merge base if there is one, and `kani` always with `--base`.
-    let (direct, kani_before) = needed(&differ(base), at_head);
+    let (direct, direct_crates) = needed(&differ(base), at_head);
+    let every = || (JUDGED.to_vec(), harnesses(at_head).into_iter().map(|(name, _)| name).collect::<Vec<_>>());
     let own_config = at_base.get("ci-verdict.toml") != at_head.get("ci-verdict.toml");
-    let plan_before = match forks[..] {
-        [] => JUDGED.to_vec(),
-        [_] if own_config => JUDGED.to_vec(),
-        [fork] => needed(&differ(fork), at_head).0,
-        _ => direct.clone(),
+    // `plan` compares with the merge base if there is one, and `kani` with `--base` too.
+    let (checks, mut crates) = match forks[..] {
+        [] => every(),
+        [_] if own_config => every(),
+        [fork] => needed(&differ(fork), at_head),
+        _ => (direct.clone(), direct_crates.clone()),
     };
-    let every_crate = || harnesses(at_head).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
-    let (plan_added, kani_added) = match forks[..] {
-        _ if !pushed => (Vec::new(), Vec::new()),
-        [fork] if fork == base => (Vec::new(), Vec::new()),
-        [fork] => (
-            if differ(base).is_empty() { Vec::new() } else { direct },
-            if differ(fork).is_empty() { every_crate() } else { needed(&differ(fork), at_head).1 },
-        ),
-        _ => (JUDGED.to_vec(), every_crate()),
-    };
-    ((plan_before, kani_before), (plan_added, kani_added))
+    if !differ(base).is_empty() {
+        crates.extend(direct_crates);
+    }
+    match forks[..] {
+        _ if !pushed => (checks, Vec::new(), crates),
+        [fork] if fork == base => (checks, Vec::new(), crates),
+        [_] => (checks, if differ(base).is_empty() { Vec::new() } else { direct }, crates),
+        _ => (checks, every().0, every().1),
+    }
 }
 
-/// Random histories with merges, renames, deletions and commits without a common one, and any two of their commits as
-/// `--base` and `--head`. Each time the checks are exactly those that the version before #92 ran, and for a forced push
-/// over `--base` also those that the other comparison needs: nothing says whether `--base` passed, nor the merge base, so
-/// a check is skipped only if it needs neither. Where there is no single merge base to compare with, that is every check.
-fn judge_a_generated_history(seed: u32) {
-    const COMMITS: usize = 60;
-    let mut state = u64::from(seed);
-    let mut random = |n: usize| {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        usize::try_from(state >> 33).expect("31 bits") % n
-    };
-    let root = repo_of(&format!("generated{seed}"), &[("ci-verdict.toml", RULES)]);
+/// The harness crates that the version before #97 named for two commits, whatever else changed.
+fn crates_before(history: &History, base: usize, head: usize) -> Vec<&'static str> {
+    let at_head = &history.files[head];
+    let touched = |from: &str| PLACES.iter().any(|path| path.starts_with(from) && history.files[base].get(path) != at_head.get(path));
+    harnesses(at_head).into_iter().filter(|(_, src)| touched("Cargo.lock") || touched(src)).map(|(name, _)| name).collect()
+}
+
+const COMMITS: usize = 60;
+
+/// A repository with random commits and their ids. Its work tree has the config [`RULES`].
+fn generated_history(name: &str, random: &mut dyn FnMut(usize) -> usize) -> (PathBuf, History, Vec<String>) {
+    let root = repo_of(name, &[("ci-verdict.toml", RULES)]);
     let mut history = History::default();
     let start = Files::from([("crates/a/src/l.rs", TEXTS[0]), ("crates/b/src/l.rs", TEXTS[3]), ("docs/a.md", TEXTS[0])]);
     history.commit(start.clone(), &[]);
@@ -3854,7 +3993,7 @@ fn judge_a_generated_history(seed: u32) {
             crossed = (!crossing && random(2) == 0).then_some((other, parent));
         }
         if parents.len() < 2 || random(4) == 0 {
-            edit(&mut files, &mut random);
+            edit(&mut files, random);
         }
         history.commit(files, &parents);
     }
@@ -3864,7 +4003,20 @@ fn judge_a_generated_history(seed: u32) {
     assert!(child.wait().expect("git").success());
 
     let shas = git_line(&root, &[vec!["rev-parse".to_owned()], (0..COMMITS).map(|n| format!("c{n}")).collect()].concat());
-    let shas: Vec<&str> = shas.lines().collect();
+    (root, history, shas.lines().map(str::to_owned).collect())
+}
+
+/// Random histories with merges, renames, deletions and commits without a common one, and any two of their commits as
+/// `--base` and `--head`. Each time the checks are exactly those that the version before #92 ran, and for a forced push
+/// over `--base` also those that the other comparison needs: nothing says whether `--base` passed, nor the merge base, so
+/// a check is skipped only if it needs neither. Where there is no single merge base to compare with, that is every check.
+fn judge_a_generated_history(seed: u32) {
+    let mut state = u64::from(seed);
+    let mut random = |n: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).expect("31 bits") % n
+    };
+    let (root, history, shas) = generated_history(&format!("generated{seed}"), &mut random);
     // Every two commits, by how many merge bases they have: itself, another one, several and none. Those that differ in much
     // need nearly every check, so they say little.
     let mut kinds: [Vec<(usize, usize)>; 4] = Default::default();
@@ -3888,11 +4040,11 @@ fn judge_a_generated_history(seed: u32) {
         let forks = history.forks(base, head);
         // Each kind both ways.
         let pushed = (case + case / 8) % 2 == 0;
-        let ((plan_before, kani_before), (plan_added, kani_added)) = expected(&history, base, head, pushed);
+        let (plan_before, plan_added, crates) = expected(&history, base, head, pushed);
 
-        let sha = shas[base];
+        let sha = &shas[base];
         let (event, text) = if pushed { ("push", format!(r#"{{"before":"{sha}"}}"#)) } else { ("pull_request", "{}".to_owned()) };
-        let names = ["--base", sha, "--head", shas[head]];
+        let names = ["--base", sha, "--head", &shas[head]];
         let (code, out, err) = in_event(&root, &[&["plan"][..], &names].concat(), event, Some(&text));
         let what = format!("c{base}..c{head} forks {forks:?} pushed {pushed}\nbase {at_base:?}\nhead {at_head:?}\n{out}{err}");
         assert_eq!(code, Some(0), "{what}");
@@ -3907,10 +4059,7 @@ fn judge_a_generated_history(seed: u32) {
             assert!(!runs(check) || plan_before.contains(&check) || plan_added.contains(&check), "nothing needs {check}: {what}");
         }
         for name in ["a", "b", "c"] {
-            let ran = listed.contains(&name);
-            assert!(ran || !kani_before.contains(&name), "the harnesses of {name} ran before: {out}{err}{what}");
-            assert!(ran || !kani_added.contains(&name), "the harnesses of {name} may be left undone: {out}{err}{what}");
-            assert!(!ran || kani_before.contains(&name) || kani_added.contains(&name), "nothing needs {name}: {out}{err}{what}");
+            assert_eq!(listed.contains(&name), crates.contains(&name), "the harnesses of {name}: {out}{err}{what}");
         }
         for check in JUDGED {
             *(if runs(check) { &mut ran } else { &mut skipped }) += 1;
@@ -3949,4 +4098,91 @@ fn no_generated_history_skips_a_check_that_it_needs_5() {
 #[test]
 fn no_generated_history_skips_a_check_that_it_needs_6() {
     judge_a_generated_history(6);
+}
+
+/// On random configs, histories, clones and events: whenever `plan` runs the Kani check, `kani` names a crate if there is
+/// one, and it names each one that the version before #97 did.
+fn judge_generated_configs(number: u32) {
+    let mut state = u64::from(number);
+    let mut random = |n: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).expect("31 bits") % n
+    };
+    let (root, history, shas) = generated_history(&format!("configs{number}"), &mut random);
+    let shallow = root.with_file_name(format!("configs{number}_shallow"));
+    let _ = std::fs::remove_dir_all(&shallow);
+    let from = format!("file://{}", root.display());
+    git(&root, &["clone", "-q", "--depth", "2", "--no-single-branch", &from, shallow.to_str().expect("utf-8")]);
+    let patterns = ["'docs/**',", "'**/*.rs',", "'crates/**',", "'apps/**',", "'new/**',", "'crates/b/*',", "'**/l.rs',"];
+    // Two commits for which it is the config's rules that decide, and there is a harness.
+    let ruled_by_paths = |base: usize, head: usize| {
+        let (old, new) = (&history.files[base], &history.files[head]);
+        let same_config = old.get("ci-verdict.toml") == new.get("ci-verdict.toml");
+        old != new && same_config && !history.forks(base, head).is_empty() && !harnesses(new).is_empty()
+    };
+    let pairs = (0..COMMITS).flat_map(|base| (0..COMMITS).map(move |head| (base, head)));
+    let pairs: Vec<(usize, usize)> = pairs.filter(|(base, head)| ruled_by_paths(*base, *head)).collect();
+    // Named, none to name, not run, refused.
+    let mut seen = [0; 4];
+    for case in 0..24 {
+        // Half of them have a rule for every file, or everything would run nearly always.
+        let ruled = if case % 2 == 0 { "'**'," } else { "" };
+        let strict = random(2) == 0;
+        let mut some = |most: usize| (0..random(most + 1)).map(|_| patterns[random(patterns.len())]).collect::<String>();
+        let (full, nothing, paths) = (some(1), some(4), some(1));
+        let full = if case % 4 == 0 { "" } else { &full };
+        let config = format!(
+            "strict = {strict}\nfull = [{full}]\nnothing = [{ruled}{nothing}]\n[check.kani]\nkani = true\npaths = ['Cargo.lock', {paths}]\n"
+        );
+        let here = if random(3) == 0 { &shallow } else { &root };
+        std::fs::write(here.join("ci-verdict.toml"), &config).expect("write");
+        let (base, head) = if random(6) == 0 { (random(COMMITS), random(COMMITS)) } else { pairs[random(pairs.len())] };
+        let (old, new) = (&shas[base], &shas[head]);
+        let (name, text) = match random(6) {
+            0 => ("push", format!(r#"{{"before":"{old}","after":"{new}","forced":true}}"#)),
+            1 => ("push", format!(r#"{{"before":"{old}","after":"{new}","forced":false}}"#)),
+            2 => ("pull_request", format!(r#"{{"before":"{old}","after":"{new}"}}"#)),
+            3 => ("push", "not an event".to_owned()),
+            4 => ("push", format!(r#"{{"before":"{new}","forced":false}}"#)),
+            _ => ("pull_request", "{}".to_owned()),
+        };
+        let commits = ["--base", old, "--head", new];
+        let (code, plan, why) = in_event(here, &[&["plan", "--check", "kani"][..], &commits].concat(), name, Some(&text));
+        let (kani_code, kani, err) = in_event(here, &[&["kani", "--event", "push"][..], &commits].concat(), name, Some(&text));
+        let what = format!("c{base}..c{head} in {}\n{config}{name} {text}\n{plan}{why}{kani}{err}", here.display());
+        assert_eq!(kani_code, Some(0), "{what}");
+        let named: Vec<&str> = kani.trim_end().strip_prefix("kani=").expect("a list").split(' ').filter(|name| !name.is_empty()).collect();
+        let every: Vec<&str> = harnesses(&history.files[head]).into_iter().map(|(name, _)| name).collect();
+        assert!(code == Some(0) || (strict && code == Some(2) && why.contains("the config is strict")), "{what}");
+        let refused = code == Some(2);
+        assert!(!refused || named.len() == every.len(), "a refused change needs every crate: {what}");
+        let runs = plan == "kani=true\n";
+        assert!(!runs || every.is_empty() || !named.is_empty(), "the check runs and proves nothing: {what}");
+        for name in crates_before(&history, base, head) {
+            assert!(named.contains(&name), "{name} was named before: {what}");
+        }
+        let kind = match (refused, runs) {
+            (true, _) => 3,
+            (_, false) => 2,
+            _ => usize::from(every.is_empty()),
+        };
+        seen[kind] += 1;
+    }
+    println!("{seen:?}");
+    assert!(seen[0] >= 6 && seen[3] >= 1, "{seen:?}");
+}
+
+#[test]
+fn on_generated_configs_kani_names_a_crate_where_plan_runs_it_1() {
+    judge_generated_configs(1);
+}
+
+#[test]
+fn on_generated_configs_kani_names_a_crate_where_plan_runs_it_2() {
+    judge_generated_configs(2);
+}
+
+#[test]
+fn on_generated_configs_kani_names_a_crate_where_plan_runs_it_3() {
+    judge_generated_configs(3);
 }

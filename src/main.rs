@@ -58,7 +58,8 @@ enum Cmd {
         #[arg(long, value_name = "NAME")]
         check: Vec<String>,
     },
-    /// Print `kani=<crates>`: the crates whose Kani harnesses an event runs, and append it to `$GITHUB_OUTPUT`.
+    /// Print `kani=<crates>`: the crates whose Kani harnesses an event runs, and append it to `$GITHUB_OUTPUT`. Where `plan`
+    /// would run everything, these are all of them.
     Kani {
         /// The commit the change is compared with. Where a GitHub run is for a forced push over it, what changed since
         /// `--head` left it counts too. Required unless `--paths` or `--all`.
@@ -284,39 +285,10 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 let own = in_work_tree(&path)?;
                 // A submodule or a linked directory changes under its own name, not the config's.
                 let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
-                // A branch is compared with where it left `--base`, not with what `--base` gained since.
-                let (mut behind, mut unsure) = (None, false);
-                let change = match (&paths, &base) {
-                    (Some(list), _) => Change::Listed(listed(list)?),
-                    (None, Some(base)) => {
-                        let head = head.as_deref().unwrap_or("HEAD");
-                        let over = pushed_over(base, head)?;
-                        match fork_point(base, head)? {
-                            Fork::Same => {
-                                // Pushed over, `--head` isn't on top of it, so the merge base couldn't be told.
-                                unsure = over;
-                                Change::Commits(vec![base.clone()], head.to_owned())
-                            }
-                            Fork::At(fork) => {
-                                behind = Some(changed(base, head, &[])?);
-                                // Without a change since the fork everything runs, so nothing may be added to that.
-                                let both = over && !changed(&fork, head, &[])?.is_empty();
-                                Change::Commits(if both { vec![fork, base.clone()] } else { vec![fork] }, head.to_owned())
-                            }
-                            Fork::None => {
-                                let why = format!("{} and {} have no commit in common, so everything runs", escaped(base), escaped(head));
-                                return finish(&config.all(&why), &check);
-                            }
-                        }
-                    }
-                    (None, None) => anyhow::bail!("give --base, --paths or --all"),
+                let (change, changed, behind, unsure) = match compare(paths.as_deref(), base.as_deref(), head.as_deref(), &is_own)? {
+                    Compared::Everything(why) => return finish(&config.all(&why), &check),
+                    Compared::Files { change, changed, behind, unsure } => (change, changed, behind, unsure),
                 };
-                let changed = change.paths()?;
-                // A change to the config on `--base` since the fork changes how the merge is judged, too.
-                if let Some(p) = behind.iter().flatten().find(|p| is_own(p)) {
-                    let why = format!("{p} differs between --base and --head, and it decides the plan, so everything runs");
-                    return finish(&config.all(&why), &check);
-                }
                 // One budget for the whole command: neither the paths nor the config can make each path cost it again.
                 let mut steps = config.steps(&changed);
                 if config.strict() {
@@ -351,10 +323,8 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     Change::Commits(bases, head) => Box::new(commit_reader(bases, head)),
                     Change::Listed(_) => Box::new(file_reader(work_tree().ok().flatten())),
                 };
-                // A change that narrows the config must not be judged by the narrowed one.
-                let mut plan = |changed: &[String]| match changed.iter().find(|p| is_own(p)) {
-                    _ if unsure => config.all("what a commit that was pushed over left undone can't be told, so everything runs"),
-                    Some(p) => config.all(&format!("{p} changed, and it decides the plan, so everything runs")),
+                let mut plan = |changed: &[String]| match everything(changed, unsure, &is_own) {
+                    Some(why) => config.all(&why),
                     None => match &harness {
                         Some(crates) => steps.plan_with_contents_and_kani(changed, &read, crates),
                         None => steps.plan_with_contents(changed, &read),
@@ -1634,6 +1604,69 @@ fn finish(plan: &Plan, check: &[String]) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// What `plan` and `kani` judge. Both ask [`compare`] and then [`everything`], so that they agree on when everything runs.
+enum Compared {
+    /// Everything runs, for this reason.
+    Everything(String),
+    Files {
+        change: Change,
+        /// The files of `change`.
+        changed: Vec<String>,
+        /// For a branch behind `--base`, what differs from `--base` itself.
+        behind: Option<Vec<String>>,
+        /// Whether what a commit that was pushed over left undone can't be told.
+        unsure: bool,
+    },
+}
+
+/// The change from `base` to `head`, or the one that the list `paths` names. `is_own` says which file is the config.
+fn compare(paths: Option<&Path>, base: Option<&str>, head: Option<&str>, is_own: &dyn Fn(&String) -> bool) -> anyhow::Result<Compared> {
+    // A branch is compared with where it left `--base`, not with what `--base` gained since.
+    let (mut behind, mut unsure) = (None, false);
+    let change = match (paths, base) {
+        (Some(list), _) => Change::Listed(listed(list)?),
+        (None, Some(base)) => {
+            let head = head.unwrap_or("HEAD");
+            let over = pushed_over(base, head)?;
+            match fork_point(base, head)? {
+                Fork::Same => {
+                    // Pushed over, `--head` isn't on top of it, so the merge base couldn't be told.
+                    unsure = over;
+                    Change::Commits(vec![base.to_owned()], head.to_owned())
+                }
+                Fork::At(fork) => {
+                    behind = Some(changed(base, head, &[])?);
+                    // Without a change since the fork everything runs, so nothing may be added to that.
+                    let both = over && !changed(&fork, head, &[])?.is_empty();
+                    Change::Commits(if both { vec![fork, base.to_owned()] } else { vec![fork] }, head.to_owned())
+                }
+                Fork::None => {
+                    let why = format!("{} and {} have no commit in common, so everything runs", escaped(base), escaped(head));
+                    return Ok(Compared::Everything(why));
+                }
+            }
+        }
+        (None, None) => anyhow::bail!("give --base, --paths or --all"),
+    };
+    let changed = change.paths()?;
+    // A change to the config on `--base` since the fork changes how the merge is judged, too.
+    if let Some(p) = behind.iter().flatten().find(|p| is_own(p)) {
+        let why = format!("{p} differs between --base and --head, and it decides the plan, so everything runs");
+        return Ok(Compared::Everything(why));
+    }
+    Ok(Compared::Files { change, changed, behind, unsure })
+}
+
+/// Why everything runs for these files, before the config is asked about them.
+fn everything(changed: &[String], unsure: bool, is_own: &dyn Fn(&String) -> bool) -> Option<String> {
+    if unsure {
+        return Some("what a commit that was pushed over left undone can't be told, so everything runs".into());
+    }
+    // A change that narrows the config must not be judged by the narrowed one.
+    let own = changed.iter().find(|p| is_own(p))?;
+    Some(format!("{own} changed, and it decides the plan, so everything runs"))
+}
+
 /// The paths of `paths` that no pattern covers and that aren't the config. Past the steps a strict config can't tell.
 fn uncovered(steps: &mut Steps<'_>, paths: Vec<String>, is_own: &dyn Fn(&String) -> bool) -> anyhow::Result<Vec<String>> {
     let mut found = Vec::new();
@@ -1659,11 +1692,16 @@ enum Fork {
     None,
 }
 
-/// As `git diff base...head` reads it, but only where that is sure: see [`Fork`].
-fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
+/// Whether the clone lacks older commits.
+fn is_shallow() -> anyhow::Result<bool> {
     let shallow = git(&["rev-parse", "--is-shallow-repository"])?;
     ensure!(shallow.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&shallow.stderr).trim());
-    if shallow.stdout != b"false\n" {
+    Ok(shallow.stdout != b"false\n")
+}
+
+/// As `git diff base...head` reads it, but only where that is sure: see [`Fork`].
+fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
+    if is_shallow()? {
         // A merge base found above the cut may not be the one a merge would use.
         return Ok(Fork::Same);
     }
@@ -1679,7 +1717,8 @@ fn fork_point(base: &str, head: &str) -> anyhow::Result<Fork> {
 
 /// Whether this is a GitHub run for a forced push, to a branch or a pull request, and `base` is the commit that was pushed
 /// over. Its checks may have failed or been cancelled, or they passed where the merge base never ran, so what differs from
-/// either counts. If GitHub's file about the event can't be read, or a push doesn't say, it may be.
+/// either counts. If GitHub's file about the event can't be read, or a push doesn't say, it may be. A shallow clone may not
+/// show that `head` is on top of `base`; there a push that says it wasn't forced is believed.
 fn pushed_over(base: &str, head: &str) -> anyhow::Result<bool> {
     let Some(name) = std::env::var_os("GITHUB_EVENT_NAME").filter(|name| !name.is_empty()) else { return Ok(false) };
     let here = Path::new(".");
@@ -1691,7 +1730,16 @@ fn pushed_over(base: &str, head: &str) -> anyhow::Result<bool> {
         Some(None) => name == "push",
         None => true,
     };
-    Ok(maybe && !is_ancestor(here, base, head)?)
+    if !maybe || is_ancestor(here, base, head)? {
+        return Ok(false);
+    }
+    let Some(event) = event.filter(|event| event.get("forced") == Some(&serde_json::Value::Bool(false))) else { return Ok(true) };
+    // What the event says is about the commit it names.
+    let pushed = match event.get("after").and_then(serde_json::Value::as_str) {
+        Some(after) => commit(here, after).ok() == Some(commit(here, head)?),
+        None => true,
+    };
+    Ok(!(pushed && is_shallow()?))
 }
 
 fn split_lines(text: &[u8]) -> Vec<String> {
@@ -1844,57 +1892,62 @@ fn append_output(lines: &str) -> anyhow::Result<()> {
 
 /// `kani`: the harness crates the event runs, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`.
 /// A pull request and the merge queue run none, a dispatch runs every harness, and a push classifies its diff;
-/// `--paths` classifies its list whatever the event.
+/// `--paths` classifies its list whatever the event. [`kani_changed`] classifies.
 fn kani_cmd(
     base: Option<String>,
     head: Option<String>,
     paths: Option<PathBuf>,
     all: bool,
     event: Option<String>,
-    config: PathBuf,
+    path: PathBuf,
 ) -> anyhow::Result<ExitCode> {
-    let text = std::fs::read_to_string(&config).with_context(|| format!("read {}", config.display()))?;
-    let settings = Settings::parse(&text).with_context(|| format!("{}", config.display()))?;
-    let mut crates = Crates { config: &config, head: head.as_deref(), read: None };
+    let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let settings = Settings::parse(&text).with_context(|| format!("{}", path.display()))?;
+    let mut crates = Crates { config: &path, head: head.as_deref(), read: None };
     let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
-    let config = Config::with_crates(settings, find).with_context(|| format!("{}", config.display()))?;
+    let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
     // The work tree is needed whatever the event; the scan of harness crates only when the event can run one.
     kani_top()?;
-    let at = head.as_deref();
-    let selected = if all {
-        harness_crates_at(at)?
-    } else if let Some(list) = &paths {
-        let harness = harness_crates_at(at)?;
-        config.kani_crates(&listed(list)?, &harness)
+    let event = flag_or_env(event, "EVENT").unwrap_or_default();
+    let selected = if all || (paths.is_none() && event.ends_with("_dispatch")) {
+        harness_crates_at(head.as_deref())?
+    } else if paths.is_some() || event == "push" {
+        kani_changed(&config, &path, paths.as_deref(), base.as_deref(), head.as_deref())?
     } else {
-        let event = flag_or_env(event, "EVENT").unwrap_or_default();
-        if event == "pull_request" || event == "merge_group" {
-            Vec::new()
-        } else if event.ends_with("_dispatch") {
-            harness_crates_at(at)?
-        } else if event == "push" {
-            let Some(base) = &base else {
-                anyhow::bail!("give --base, --paths or --all");
-            };
-            let harness = harness_crates_at(at)?;
-            let head = head.as_deref().unwrap_or("HEAD");
-            let mut bases = vec![base.clone()];
-            if pushed_over(base, head)? {
-                match fork_point(base, head)? {
-                    Fork::At(fork) if !changed(&fork, head, &[])?.is_empty() => bases.push(fork),
-                    // There is nothing to choose by.
-                    _ => bases.clear(),
-                }
-            }
-            if bases.is_empty() { harness } else { config.kani_crates(&changed_since(&bases, head, &[])?, &harness) }
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     };
     let line = format!("kani={}\n", selected.join(" "));
     append_output(&line)?;
     print!("{line}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The harness crates that a change needs: every one where `plan` would run everything, and also where a strict config
+/// makes it refuse the change. Beside the files that `plan` judges, a branch behind `--base` is charged for what differs from
+/// `--base` itself.
+fn kani_changed(config: &Config, path: &Path, paths: Option<&Path>, base: Option<&str>, head: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let every = harness_crates_at(head)?;
+    let own = in_work_tree(path)?;
+    let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
+    let (changed, behind) = match compare(paths, base, head, &is_own)? {
+        Compared::Files { changed, behind, unsure, .. } if everything(&changed, unsure, &is_own).is_none() => (changed, behind),
+        Compared::Everything(_) | Compared::Files { .. } => return Ok(every),
+    };
+    let mut steps = config.steps(&changed);
+    // `plan` spends steps on this too, so it can run out of them where a list alone wouldn't.
+    if config.strict() && !uncovered(&mut steps, changed.clone(), &is_own).is_ok_and(|none| none.is_empty()) {
+        return Ok(every);
+    }
+    let mut needed = steps.kani_crates(&changed, &every);
+    if let Some(behind) = behind.filter(|behind| !behind.is_empty()) {
+        steps.restart(&behind);
+        for name in steps.kani_crates(&behind, &every) {
+            if !needed.contains(&name) {
+                needed.push(name);
+            }
+        }
+    }
+    Ok(needed)
 }
 
 /// The top of the work tree, where the harness crates live.
