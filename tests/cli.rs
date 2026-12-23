@@ -1867,6 +1867,22 @@ fn workflows_judges_continue_on_error_by_the_matrix_value() {
     }
 }
 
+/// #106: a needed job that may fail is a problem until `--outside` names it, and a step that may fail is a line.
+#[test]
+fn workflows_names_a_needed_job_and_a_step_that_may_fail() {
+    let text = CI_SHAPE.replace("  rust:\n", "  rust:\n    continue-on-error: true\n");
+    assert_ne!(text, CI_SHAPE);
+    let text = format!("{text}    steps:\n      - {{name: report, run: x, continue-on-error: true}}\n");
+    let dir = workflows_dir("workflows_may_fail", &[("ci.yml", &text)]);
+    let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
+    let note = "ci-verdict workflows: not checked: ci.yml: step 1 of job ci (report) has continue-on-error: true, so its failure doesn't fail the job, which posts the required check ci. Fine for a step that is only advice, or whose outcome a later step reads\n";
+    let (code, out, err) = at(&[]);
+    assert_eq!((code, out.as_str(), err.lines().count()), (Some(1), "", 2), "{err}");
+    assert!(err.starts_with("ci-verdict workflows: ci.yml: job ci posts the required check ci and needs rust, which has"), "{err}");
+    assert!(err.ends_with(note), "{err}");
+    assert_eq!(at(&["--outside", "ci.yml:rust"]), (Some(0), String::new(), note.to_owned()));
+}
+
 #[test]
 fn workflows_cannot_decide_without_workflows_to_read() {
     let dir = workflows_dir("workflows_unreadable", &[("w.yml", "on: [pull_request\n")]);

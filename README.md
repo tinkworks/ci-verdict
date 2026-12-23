@@ -226,7 +226,7 @@ must be `always()` or `!cancelled()` (also as `${{ always() }}`), and without `n
 all, since a skipped check counts as passing; its `continue-on-error:` must be absent or `false`, also for the one job of a matrix it is judged for (below); and it must
 need every other job of the workflow, every name in its `needs:` being a job of that workflow. A job
 deliberately left out is listed with `--outside <workflow>:<job>` (repeatable), with its reason where it is
-left out; an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no
+left out, and so is a needed job that may fail (below); an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no
 required check is left alone. Each problem is one line on stderr, `ci-verdict workflows: <problem>`, and the
 exit code is 1; no problem is 0, and a directory or workflow that cannot be read or parsed is 2.
 
@@ -251,6 +251,14 @@ A `continue-on-error: ${{ matrix.<key> }}` is judged for each job by its own val
 several jobs post the same name, one `true` is enough. Any other value (`'false'` in quotes is text, and GitHub takes only a boolean), a job
 without the key, a matrix that can't be expanded, and any other expression with `matrix` in it (`${{ matrix.x || false }}`) are exit 2: a line
 says it can't tell whether a failure would fail the run. An expression without the matrix counts as a problem, since it can be true.
+
+A job that the required job needs is judged for its `continue-on-error:` too, for all jobs of its matrix together: when it fails,
+GitHub gives `success` as its `needs.<job>.result`, so `gate` and any other step of the required job sees nothing. It is a problem, or
+exit 2, as above. Where that is meant, say so with `--outside <workflow>:<job>`, as for a job that isn't needed.
+
+A `continue-on-error:` on a step of the job that posts the required check is no problem, as some steps are only advice: unless it is
+`false`, one line that starts with `ci-verdict workflows: not checked:` names the step, and the exit code stays the same. The steps of
+other jobs aren't looked at: many set up a cache, and a later step reads their outcome.
 
 A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
 for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from
@@ -461,7 +469,7 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 | --- | --- |
 | 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:` from a matrix it can't tell, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 

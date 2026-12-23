@@ -31,6 +31,9 @@ pub(crate) struct Judged {
     /// It posts a required check and doesn't run on `merge_group`, which wasn't asked about: with a
     /// merge queue the check would never come.
     pub(crate) no_merge_group: bool,
+    /// Each step of a job posting a required check that may fail without failing the job, one line each:
+    /// no problem, as an advisory step is meant to.
+    pub(crate) lenient_steps: Vec<String>,
 }
 
 /// A job of a workflow, with the fields it was written with.
@@ -43,6 +46,8 @@ struct Job<'a> {
     checks: Option<Vec<String>>,
     /// For a `continue-on-error:` that is one value of its matrix, what it is for each of `checks`.
     tolerated: Option<BTreeMap<String, Tolerated>>,
+    /// For the same, the worst of all jobs of its matrix, also when `checks` is `None` for its name.
+    worst: Option<Tolerated>,
     fields: Vec<(&'a Yaml<'a>, &'a Yaml<'a>)>,
 }
 
@@ -101,7 +106,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
                 Some(name) => scalar_text(file, name, &format!("job {id}'s name"))?.filter(|name| !name.is_empty()),
             };
             let check = name.clone().unwrap_or_else(|| id.clone());
-            jobs.push(Job { id, check, checks: None, tolerated: None, fields });
+            jobs.push(Job { id, check, checks: None, tolerated: None, worst: None, fields });
         }
     }
     // A matrix's values are read again as written, and only when a job has a strategy.
@@ -112,7 +117,11 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     };
     let written = raw.as_ref().map(|docs| docs.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs)));
     for job in &mut jobs {
-        match checks_of(file, job, written.as_ref()) {
+        let matrix = matrix_of(file, job, written.as_ref());
+        if let (Ok(Some(matrix)), Some(key)) = (&matrix, tolerance_key(job)) {
+            job.worst = matrix.combos.iter().map(|combo| tolerated_for(key, matrix, combo)).max();
+        }
+        match checks_of(job, matrix) {
             Ok((checks, tolerated)) => (job.checks, job.tolerated) = (Some(checks), tolerated),
             Err(why) => {
                 unknown.push(format!("{file} job {} ({why})", job.id));
@@ -131,6 +140,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     }
 
     let (mut found, mut unsure): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut lenient_steps: Vec<String> = Vec::new();
     let mut posting: Option<&str> = None;
     let mut posted: BTreeSet<String> = BTreeSet::new();
     for job in &jobs {
@@ -140,9 +150,14 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         // GitHub skips a matrix job before it expands the matrix: the one check it then posts, as
         // skipped, has the name as written.
         let skipped = (job.checks.is_some() && !checks.contains(&job.check) && can_skip(file, job)?).then_some(&job.check);
+        let mut judged = false;
         for check in checks.iter().chain(skipped) {
             if !required_names.contains(&check.as_str()) {
                 continue;
+            }
+            // The steps are the same for each check of a matrix job.
+            if !std::mem::replace(&mut judged, true) {
+                lenient_steps.extend(lenient_steps_of(file, job, check)?);
             }
             posting.get_or_insert(check.as_str());
             if job.checks.is_some() {
@@ -165,46 +180,56 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         no_merge_group = !merge_queue && !events.iter().any(|(name, _)| name == "merge_group");
         found.extend(trigger_problems(file, &events, check, merge_queue)?);
     }
-    Ok(Judged { problems: found, posted, unknown, unsure, no_merge_group })
+    Ok(Judged { problems: found, posted, unknown, unsure, no_merge_group, lenient_steps })
 }
 
 /// The checks a job posts, and what a `continue-on-error:` from its matrix is for each.
 type Posts = (Vec<String>, Option<BTreeMap<String, Tolerated>>);
 
+/// The matrix of `job`, expanded, or why it can't be; `None` for a job without one, or with a `uses:`,
+/// whose checks aren't named by it. `written` is each job of the workflow read again with its values as
+/// written, for a job with a strategy.
+fn matrix_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &Yaml<'_>>, String>>) -> Result<Option<Matrix>, String> {
+    if field(&job.fields, "uses").is_some() {
+        return Ok(None);
+    }
+    let Some(node) = field(&job.fields, "strategy").filter(|node| !is_null(node)) else {
+        return Ok(None);
+    };
+    // A strategy that can't be read as a mapping without a matrix may well have one.
+    if !entries_of(file, node, "a strategy").map_or(true, |entries| field(&entries, "matrix").is_some()) {
+        return Ok(None);
+    }
+    written
+        .ok_or_else(|| "it wasn't read as written".to_owned())
+        .and_then(|written| written.as_ref().map_err(Clone::clone))
+        .and_then(|jobs| written_matrix(jobs, &job.id))
+        .and_then(expand)
+        .map(Some)
+        .map_err(|why| format!("its matrix can't be expanded here: {why}"))
+}
+
 /// The checks `job` posts, by the names GitHub gives them, or why only GitHub knows them. A job
 /// that calls a reusable workflow posts one check for each job there, named `<this job> / <that
 /// job>`. A matrix makes one job of each of its combinations, named by its `name:` with
 /// `${{ matrix.<key> }}` put in, or else by its `name:` or id with the combination's values after it:
-/// `test (Linux, 1)`. Any other expression in the name is known only when the job runs. `written`
-/// is each job of the workflow read again with its values as written, for a job with a strategy.
+/// `test (Linux, 1)`. Any other expression in the name is known only when the job runs. `matrix` is
+/// what [`matrix_of`] says of the job.
 /// With the checks comes what a `continue-on-error:` that is one value of the matrix is for each.
-fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &Yaml<'_>>, String>>) -> Result<Posts, String> {
+fn checks_of(job: &Job<'_>, matrix: Result<Option<Matrix>, String>) -> Result<Posts, String> {
     if field(&job.fields, "uses").is_some() {
         return Err("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned());
     }
-    if let Some(node) = field(&job.fields, "strategy").filter(|node| !is_null(node)) {
-        // A strategy that can't be read as a mapping without a matrix may well have one.
-        let matrix = entries_of(file, node, "a strategy").map_or(true, |entries| field(&entries, "matrix").is_some());
-        if matrix {
-            let combos = written
-                .ok_or_else(|| "it wasn't read as written".to_owned())
-                .and_then(|written| written.as_ref().map_err(Clone::clone))
-                .and_then(|jobs| written_matrix(jobs, &job.id))
-                .and_then(expand)
-                .map_err(|why| format!("its matrix can't be expanded here: {why}"))?;
-            let names = matrix_names(&job.check, &combos)?;
-            let tolerated = field(&job.fields, "continue-on-error").and_then(|node| match plain(node) {
-                Yaml::Value(Scalar::String(s)) => whole_expression(s).and_then(matrix_key).map(|key| tolerated_by(key, &names, &combos)),
-                _ => None,
-            });
-            let mut checks: Vec<String> = Vec::new();
-            for name in names {
-                if !checks.contains(&name) {
-                    checks.push(name);
-                }
+    if let Some(matrix) = matrix? {
+        let names = matrix_names(&job.check, &matrix)?;
+        let tolerated = tolerance_key(job).map(|key| tolerated_by(key, &names, &matrix));
+        let mut checks: Vec<String> = Vec::new();
+        for name in names {
+            if !checks.contains(&name) {
+                checks.push(name);
             }
-            return Ok((checks, tolerated));
         }
+        return Ok((checks, tolerated));
     }
     if job.check.contains("${{") {
         return Err("its name is an expression".to_owned());
@@ -212,26 +237,38 @@ fn checks_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &
     Ok((vec![job.check.clone()], None))
 }
 
+/// The key of a `continue-on-error: ${{ matrix.<key> }}` of `job`.
+fn tolerance_key<'a>(job: &Job<'a>) -> Option<&'a str> {
+    match plain(field(&job.fields, "continue-on-error")?) {
+        Yaml::Value(Scalar::String(s)) => whole_expression(s).and_then(matrix_key),
+        _ => None,
+    }
+}
+
 /// What `continue-on-error: ${{ matrix.<key> }}` is for each check of `names`, the check of each job
-/// of `matrix`. GitHub takes only a boolean there, so any other value, a missing one or text such as
-/// `'false'` isn't told.
+/// of `matrix`.
 fn tolerated_by(key: &str, names: &[String], matrix: &Matrix) -> BTreeMap<String, Tolerated> {
-    let lower = key.to_ascii_lowercase();
     let mut out: BTreeMap<String, Tolerated> = BTreeMap::new();
     for (combo, name) in matrix.combos.iter().zip(names) {
-        let one = match matrix.value(combo, &lower) {
-            Some(Value::Bool(false)) => Tolerated::No,
-            Some(Value::Bool(true)) => Tolerated::Yes,
-            Some(Value::Str(text)) => Tolerated::Unsure(format!("which is the text {text:?} for it, not true or false")),
-            Some(Value::Int(i)) => Tolerated::Unsure(format!("which is the number {i} for it, not true or false")),
-            None => Tolerated::Unsure(format!("and its matrix gives it no {key}")),
-        };
+        let one = tolerated_for(key, matrix, combo);
         let worst = out.entry(name.clone()).or_insert(Tolerated::No);
         if one > *worst {
             *worst = one;
         }
     }
     out
+}
+
+/// What `continue-on-error: ${{ matrix.<key> }}` is for the job `combo` of `matrix`. GitHub takes only
+/// a boolean there, so any other value, a missing one or text such as `'false'` isn't told.
+fn tolerated_for(key: &str, matrix: &Matrix, combo: &Combo) -> Tolerated {
+    match matrix.value(combo, &key.to_ascii_lowercase()) {
+        Some(Value::Bool(false)) => Tolerated::No,
+        Some(Value::Bool(true)) => Tolerated::Yes,
+        Some(Value::Str(text)) => Tolerated::Unsure(format!("which is the text {text:?} for it, not true or false")),
+        Some(Value::Int(i)) => Tolerated::Unsure(format!("which is the number {i} for it, not true or false")),
+        None => Tolerated::Unsure(format!("and its matrix gives it no {key}")),
+    }
 }
 
 /// The expression `text` is, when it is one `${{ }}` and nothing else, no space around it either.
@@ -953,9 +990,8 @@ fn job_problems(
         let shown = scalar_text(file, node, &format!("job {}'s if", job.id))?.unwrap_or_default();
         found.push(format!("{file}: job {} posts the required check {}, but its if: ({shown}) can skip it, {skipped}", job.id, check));
     }
-    if let Some(node) = field(&job.fields, "continue-on-error") {
-        let shown = scalar_text(file, node, &format!("job {}'s continue-on-error", job.id))?.unwrap_or_else(|| "(empty)".to_owned());
-        match tolerated(job, check, &shown) {
+    if let Some(shown) = continue_on_error(file, job)? {
+        match tolerated(job, Some(check), &shown) {
             Tolerated::No => {}
             Tolerated::Yes => found.push(format!(
                 "{file}: job {} posts the required check {} with continue-on-error: {shown}: its failure wouldn't fail the run",
@@ -978,6 +1014,22 @@ fn job_problems(
                     "{file}: job {} posts the required check {} but needs {need}, which isn't a job of this workflow, so the run never starts and the check never comes",
                     job.id, check
                 ));
+        } else if !outside_set.contains(need.as_str())
+            && let Some(needed) = jobs.iter().find(|other| &other.id == need)
+            && let Some(shown) = continue_on_error(file, needed)?
+        {
+            // GitHub gives a job that needs it `success` for its result, whatever it was.
+            match tolerated(needed, None, &shown) {
+                Tolerated::No => {}
+                Tolerated::Yes => found.push(format!(
+                    "{file}: job {} posts the required check {} and needs {need}, which has continue-on-error: {shown}: when it fails, its result there is still success, so the check can't see it. Take that out, or add --outside {file}:{need} with a reason",
+                    job.id, check
+                )),
+                Tolerated::Unsure(why) => unsure.push(format!(
+                    "{file}: can't tell whether job {}, which posts the required check {}, would see a failure of {need}, which it needs: the continue-on-error: of {need} is {shown}, {why}. If it may fail, add --outside {file}:{need} with a reason",
+                    job.id, check
+                )),
+            }
         }
     }
     for other in jobs {
@@ -991,20 +1043,59 @@ fn job_problems(
     Ok(found)
 }
 
-/// Whether `job` may fail without failing the run where it posts `check`, by its `continue-on-error:`
-/// as `written`. Only `false` is no. A value of its matrix is judged by the jobs that post `check`, or
-/// by all of them for the check of a skipped job, which none of them posts. An expression that may
-/// use the matrix in another way isn't told; any other may be true.
-fn tolerated(job: &Job<'_>, check: &str, written: &str) -> Tolerated {
+/// The `continue-on-error:` of `job` as written, if it has one.
+fn continue_on_error(file: &str, job: &Job<'_>) -> anyhow::Result<Option<String>> {
+    let Some(node) = field(&job.fields, "continue-on-error") else {
+        return Ok(None);
+    };
+    let shown = scalar_text(file, node, &format!("job {}'s continue-on-error", job.id))?;
+    Ok(Some(shown.unwrap_or_else(|| "(empty)".to_owned())))
+}
+
+/// The steps of `job`, which posts the required check `check`, that may fail without failing the job: each whose
+/// `continue-on-error:` isn't `false`. Whether that is meant, the workflow doesn't say.
+fn lenient_steps_of(file: &str, job: &Job<'_>, check: &str) -> anyhow::Result<Vec<String>> {
+    let steps = match field(&job.fields, "steps").map(plain) {
+        None | Some(Yaml::Value(Scalar::Null)) => return Ok(Vec::new()),
+        Some(Yaml::Sequence(steps)) => steps,
+        Some(_) => bail!("{file}: job {}'s steps aren't a list, so they can't be read", job.id),
+    };
+    let mut out = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let what = format!("step {} of job {}", i + 1, job.id);
+        let fields = entries_of(file, step, &what)?;
+        let Some(node) = field(&fields, "continue-on-error") else {
+            continue;
+        };
+        let shown = scalar_text(file, node, &format!("the continue-on-error of {what}"))?.unwrap_or_else(|| "(empty)".to_owned());
+        if shown.trim() == "false" {
+            continue;
+        }
+        let called = ["name", "id"].iter().find_map(|key| scalar_text(file, field(&fields, key)?, &what).ok().flatten());
+        let called = called.map_or_default(|called| format!(" ({called})"));
+        let may = if shown.trim() == "true" { "doesn't" } else { "may not" };
+        out.push(format!(
+            "not checked: {file}: {what}{called} has continue-on-error: {shown}, so its failure {may} fail the job, which posts the required check {check}. Fine for a step that is only advice, or whose outcome a later step reads"
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether `job` may fail without failing the run, by its `continue-on-error:` as `written`: where it posts
+/// `check`, or any job of it without one. Only `false` is no. A value of its matrix is judged by the jobs that post
+/// `check`, or by all of them without one and for the check of a skipped job, which none of them posts. An
+/// expression that may use the matrix in another way isn't told; any other may be true.
+fn tolerated(job: &Job<'_>, check: Option<&str>, written: &str) -> Tolerated {
     if written.trim() == "false" {
         return Tolerated::No;
     }
     if !(written.contains("${{") && written.to_ascii_lowercase().contains("matrix")) {
         return Tolerated::Yes;
     }
-    job.tolerated
-        .as_ref()
-        .and_then(|by_check| by_check.get(check).or_else(|| by_check.values().max()).cloned())
+    check
+        .and_then(|check| job.tolerated.as_ref()?.get(check))
+        .or(job.worst.as_ref())
+        .cloned()
         .unwrap_or_else(|| Tolerated::Unsure("which isn't one value of a matrix that can be read here".to_owned()))
 }
 
@@ -1513,8 +1604,8 @@ jobs:
         let check = field(&fields, "name").map_or_else(|| "test".to_owned(), |name| scalar_text("w.yml", name, "").unwrap().unwrap());
         let written = load_as_written(&text);
         let written = written.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs));
-        checks_of("w.yml", &Job { id: "test".to_owned(), check, checks: None, tolerated: None, fields }, Some(&written))
-            .map(|(checks, _)| checks)
+        let job = Job { id: "test".to_owned(), check, checks: None, tolerated: None, worst: None, fields };
+        checks_of(&job, matrix_of("w.yml", &job, Some(&written))).map(|(checks, _)| checks)
     }
 
     fn matrix(matrix: &str) -> Result<Vec<String>, String> {
@@ -2018,9 +2109,77 @@ jobs:
         assert_eq!(judged(none, &["ci"], true).unsure.len(), 1);
         let hidden = "on: [pull_request, merge_group]\njobs:\n  a:\n    name: ci\n    continue-on-error: ${{ matrix.x }}\n    strategy:\n      matrix: ${{ fromJSON('{}') }}\n    runs-on: x\n  ci:\n    if: always()\n    needs: a\n    runs-on: x\n";
         let j = judged(hidden, &["ci"], true);
-        assert!(j.posted.contains("ci") && j.unsure.len() == 1, "{:?}", j.unsure);
+        // Once as a job that may post it, once as a job that `ci` needs.
+        assert!(j.posted.contains("ci") && j.unsure.len() == 2, "{:?}", j.unsure);
         // The check of the job when GitHub skips it, before the matrix: judged by all of its jobs.
         let skipped = lenient("        x: [false, true]\n", "${{ matrix.x }}\n    if: github.actor == 'a'");
         has(&judged(&skipped, &["test"], true).problems, "wouldn't fail the run");
+    }
+
+    fn needing(job: &str) -> String {
+        format!(
+            "on: [pull_request, merge_group]\njobs:\n  test:\n    runs-on: x\n{job}  ci:\n    if: always()\n    needs: [test]\n    runs-on: x\n"
+        )
+    }
+
+    /// #106: the result of a needed job with `continue-on-error` is `success` when it failed.
+    #[test]
+    fn continue_on_error_of_a_needed_job_is_judged() {
+        let matrix = |values: &str, name: &str| {
+            format!("    continue-on-error: ${{{{ matrix.x }}}}\n{name}    strategy:\n      matrix:\n        x: {values}\n")
+        };
+        // GitHub alone knows the name, which doesn't matter for a needed job.
+        let hidden = "    name: t ${{ github.actor }} ${{ matrix.x }}\n";
+        for (job, problem, unsure) in [
+            ("    continue-on-error: true\n".to_owned(), 1, 0),
+            ("    continue-on-error: ${{ github.event_name == 'push' }}\n".to_owned(), 1, 0),
+            ("    continue-on-error: false\n".to_owned(), 0, 0),
+            ("    continue-on-error: 'false'\n".to_owned(), 0, 0),
+            ("    steps:\n      - run: a\n        continue-on-error: true\n".to_owned(), 0, 0),
+            (matrix("[false]", ""), 0, 0),
+            (matrix("[false, true]", ""), 1, 0),
+            (matrix("[true, false]", hidden), 1, 0),
+            (matrix("[false]", hidden), 0, 0),
+            (matrix("['x', false]", ""), 0, 1),
+            (matrix("${{ fromJSON('[]') }}", ""), 0, 1),
+        ] {
+            let text = needing(&job);
+            let j = judged(&text, &["ci"], true);
+            assert_eq!((j.problems.len(), j.unsure.len()), (problem, unsure), "{job}: {:?} {:?}", j.problems, j.unsure);
+            assert!(j.lenient_steps.is_empty(), "{job}: {:?}", j.lenient_steps);
+            for line in j.problems.iter().chain(&j.unsure) {
+                assert!(line.contains("job ci") && line.contains("needs") && line.contains("--outside w.yml:test"), "{line}");
+            }
+            // The way to say that it is meant.
+            let said = problems("w.yml", &text, &["ci".to_owned()], &["test".to_owned()], true).expect("read");
+            assert!(said.problems.is_empty() && said.unsure.is_empty(), "{job}: {:?} {:?}", said.problems, said.unsure);
+        }
+        // Only for a job that is needed by one with a required check.
+        assert_eq!(judged(&needing("    continue-on-error: true\n"), &["other"], true).problems, Vec::<String>::new());
+        // `--outside` says nothing of the required job's own.
+        let own = "on: [pull_request, merge_group]\njobs:\n  ci:\n    continue-on-error: true\n    runs-on: x\n";
+        has(&check_outside(own, &["ci"]), "wouldn't fail the run");
+    }
+
+    /// #106: a step that may fail is named, but is no problem.
+    #[test]
+    fn a_lenient_step_of_a_required_job_is_named() {
+        let text = "on: [pull_request, merge_group]\njobs:\n  ci:\n    runs-on: x\n    strategy:\n      matrix:\n        v: [1, 2]\n    steps:\n      - run: a\n      - {name: report, id: r, run: b, continue-on-error: true}\n      - {id: c, run: c, continue-on-error: \"${{ github.actor == 'a' }}\"}\n      - {run: d, continue-on-error: false}\n      - {run: e, continue-on-error: 'true'}\n";
+        let j = judged(text, &["ci (1)", "ci (2)"], true);
+        assert!(j.problems.is_empty() && j.unsure.is_empty(), "{:?} {:?}", j.problems, j.unsure);
+        // Once for each step, not for each check of the matrix.
+        assert_eq!(j.lenient_steps.len(), 3, "{:?}", j.lenient_steps);
+        for (line, part) in j.lenient_steps.iter().zip([
+            "step 2 of job ci (report) has continue-on-error: true, so its failure doesn't fail the job",
+            "step 3 of job ci (c) has continue-on-error: ${{ github.actor == 'a' }}, so its failure may not fail the job",
+            "step 5 of job ci has continue-on-error: true,",
+        ]) {
+            assert!(line.starts_with("not checked: w.yml: ") && line.contains(part), "{line}");
+        }
+        assert_eq!(judged(text, &["other"], true).lenient_steps, Vec::<String>::new());
+        for steps in ["x", "[x]", "[{run: a, continue-on-error: [true]}]"] {
+            let text = format!("on: [pull_request]\njobs:\n  ci:\n    runs-on: x\n    steps: {steps}\n");
+            assert!(problems("w.yml", &text, &["ci".to_owned()], &[], false).is_err(), "{steps}");
+        }
     }
 }

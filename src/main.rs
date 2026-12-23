@@ -123,8 +123,8 @@ cancelled, one line each naming the job and the result. Red wins over 2.")]
 report, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
 workflows by that name: a misspelled name, a check from outside them (a GitHub App), or, when a job's check name \
 can't be read from its workflow (an expression other than a matrix value, a matrix that can't be expanded exactly, a \
-reusable workflow), one that can't be told; or whether a failure of a job that posts one fails the run can't be told, as \
-its continue-on-error: comes from its matrix and isn't true or false there. A line that starts with `not checked:` \
+reusable workflow), one that can't be told; or whether a failure of a job that posts one, or of a job \
+it needs, would show can't be told, as its continue-on-error: comes from its matrix and isn't true or false there. A line that starts with `not checked:` \
 changes no exit code.")]
     Workflows {
         /// The directory of workflows.
@@ -135,8 +135,9 @@ changes no exit code.")]
         /// with its `${{ matrix.<key> }}` values put in). Can be given more than once. Defaults to `ci`.
         #[arg(long = "required", value_name = "NAME")]
         required: Vec<String>,
-        /// Each one is a job deliberately left out of a required job's `needs:`, as
-        /// `<workflow>:<job>`, with its reason where it is left out. Can be given more than once.
+        /// Each one is a job deliberately left out of a required job's `needs:`, or needed there and
+        /// meant to have its `continue-on-error:`, as `<workflow>:<job>`, with its reason in the
+        /// workflow. Can be given more than once.
         #[arg(long = "outside", value_name = "WORKFLOW:JOB")]
         outside: Vec<String>,
         /// The repository has a merge queue, or is to get one: a required check must run on
@@ -407,7 +408,9 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
 /// workflow that can't be read or parsed is an error (exit 2), never a pass, and so is a required
 /// check that no job of them posts by its name: one line each, saying whether a job whose check
 /// name isn't written in the workflow could be the one. So is one whose job may or may not fail the
-/// run. Without `merge_queue`, one more line names the workflows that would never report in a queue.
+/// run. Lines that start with `not checked:` come last and change no exit code: one for each step of a
+/// job with a required check that may fail without failing it and, without `merge_queue`, one that names
+/// the workflows that would never report in a queue.
 fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue: bool) -> anyhow::Result<ExitCode> {
     ensure!(required.iter().all(|name| !name.is_empty()), "--required: a name is empty");
     let by_default = required.is_empty();
@@ -432,6 +435,7 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
     ensure!(!files.is_empty(), "{}: no workflows (.yml or .yaml) in it", dir.display());
     let (mut red, mut unsure, mut seen) = (false, false, BTreeSet::new());
     let mut no_merge_group: Vec<&str> = Vec::new();
+    let mut lenient_steps: Vec<String> = Vec::new();
     let (mut posted, mut unknown) = (BTreeSet::new(), Vec::new());
     for (file, path) in &files {
         seen.insert(file.clone());
@@ -449,6 +453,7 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
         if judged.no_merge_group {
             no_merge_group.push(file);
         }
+        lenient_steps.extend(judged.lenient_steps);
         posted.extend(judged.posted);
         unknown.extend(judged.unknown);
     }
@@ -484,6 +489,9 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
             )
         };
         eprintln!("ci-verdict workflows: {}", escaped(&line));
+    }
+    for line in &lenient_steps {
+        eprintln!("ci-verdict workflows: {}", escaped(line));
     }
     if !no_merge_group.is_empty() {
         let line = format!(
