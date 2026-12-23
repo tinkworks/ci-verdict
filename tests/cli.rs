@@ -3275,9 +3275,9 @@ fn kani_names_every_crate_where_plan_runs_everything() {
     commit(&root, &[("crates/proved/src/new.rs", Some("fn a() {}\n")), ("docs/b", Some("b\n"))]);
     let (err, out) = both(&["--base", "base", "--head", "topic"]);
     assert_eq!(out, "kani=proved\n", "{err}");
-    // What only `--base` gained is charged for too, and its config decides as well.
+    // What only `--base` gained since doesn't count, but its config does.
     commit(&root, &[two.0, "docs/c"].map(|file| (file, Some("#[cfg(kani)] mod more {}\n"))));
-    assert_eq!(both(&["--base", "base", "--head", "topic"]).1, "kani=proved two\n");
+    assert_eq!(both(&["--base", "base", "--head", "topic"]).1, "kani=proved\n");
     git(&root, &["checkout", "-qB", "base", "start"]);
     commit(&root, &[("ci-verdict.toml", Some(&format!("{config}# more\n")))]);
     every(&["--base", "base", "--head", "topic"], "differs between --base and --head");
@@ -3872,8 +3872,47 @@ fn a_forced_push_is_compared_with_the_commit_it_replaced() {
     assert_eq!(plan("pull_request", None), "rust=true\n");
     // Another commit, such as main, is not what was pushed over, and a new pull request pushes over nothing.
     let other = r#"{"before":"8b7fa4a131ff60d76128e595ed7437d342389562"}"#;
-    assert_eq!((plan("push", Some(other)), kani("push", Some(other))), ("rust=false\n".into(), "kani=k\n".into()));
+    assert_eq!((plan("push", Some(other)), kani("push", Some(other))), ("rust=false\n".into(), "kani=\n".into()));
     assert_eq!(plan("pull_request", Some("{}")), "rust=false\n");
+}
+
+/// #92: `kani` is judged as `plan` is, from where the branch left `--base`, not by what `--base` gained since.
+#[test]
+fn kani_judges_a_branch_behind_its_base_from_where_it_left() {
+    let config = "nothing = ['docs/**', 'crates/**']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n";
+    let harness = "#[cfg(kani)]\n";
+    let root = repo_of("kani_behind", &[("ci-verdict.toml", config), ("crates/a/src/lib.rs", harness), ("crates/b/src/lib.rs", harness)]);
+    let on = |branch: &str, path: &str, text: &str| {
+        git(&root, &["checkout", "-q", branch]);
+        commit(&root, &[(path, Some(text))]);
+    };
+    let both = |base: &str| {
+        git(&root, &["checkout", "-q", "topic"]);
+        let (_, plan, why) = ci_verdict_err(&root, &["plan", "--check", "kani", "--base", base]);
+        (plan, kani_run(&root, &["kani", "--event", "push", "--base", base]).1, why)
+    };
+    git(&root, &["branch", "topic"]);
+    on("topic", "docs/a.md", "a\n");
+    on("main", "crates/a/src/lib.rs", "#[cfg(kani)]\n// main's\n");
+    let (plan, kani, why) = both("main");
+    assert_eq!((plan.as_str(), kani.as_str()), ("kani=false\n", "kani=\n"), "main changed a harness crate: {why}");
+    on("main", "Cargo.lock", "main's\n");
+    let (plan, kani, why) = both("main");
+    assert_eq!((plan.as_str(), kani.as_str()), ("kani=false\n", "kani=\n"), "main changed what runs every harness: {why}");
+    // The branch's own change counts, also where main has made the same one.
+    on("topic", "crates/b/src/lib.rs", "#[cfg(kani)]\n// both\n");
+    on("main", "crates/b/src/lib.rs", "#[cfg(kani)]\n// both\n");
+    let (plan, kani, why) = both("main");
+    assert_eq!((plan.as_str(), kani.as_str()), ("kani=true\n", "kani=b\n"), "{why}");
+    // Where the merge base can't be told, the two commits are compared, and main's changes count.
+    let shallow = root.join("shallow");
+    let url = format!("file://{}", root.display());
+    git(&root, &["clone", "-q", "--depth", "1", "--no-single-branch", "--branch", "topic", &url, shallow.to_str().expect("path")]);
+    assert_eq!(kani_run(&shallow, &["kani", "--event", "push", "--base", "origin/main"]).1, "kani=a b\n");
+    // Another config on main runs everything.
+    on("main", "ci-verdict.toml", &format!("{config}# main's\n"));
+    let (plan, kani, why) = both("main");
+    assert_eq!((plan.as_str(), kani.as_str()), ("kani=true\n", "kani=a b\n"), "{why}");
 }
 
 /// The checks of the commit that was pushed over failed, or the new push cancelled them. What they left undone is still to do.
@@ -4190,28 +4229,29 @@ fn expected(history: &History, base: usize, head: usize, pushed: bool) -> (Vec<&
     let (direct, direct_crates) = needed(&differ(base), at_head);
     let every = || (JUDGED.to_vec(), harnesses(at_head).into_iter().map(|(name, _)| name).collect::<Vec<_>>());
     let own_config = at_base.get("ci-verdict.toml") != at_head.get("ci-verdict.toml");
-    // `plan` compares with the merge base if there is one, and `kani` with `--base` too.
+    // Both commands compare with the merge base if there is one.
     let (checks, mut crates) = match forks[..] {
         [] => every(),
         [_] if own_config => every(),
         [fork] => needed(&differ(fork), at_head),
         _ => (direct.clone(), direct_crates.clone()),
     };
-    if !differ(base).is_empty() {
-        crates.extend(direct_crates);
-    }
     match forks[..] {
         _ if !pushed => (checks, Vec::new(), crates),
         [fork] if fork == base => (checks, Vec::new(), crates),
-        [_] => (checks, if differ(base).is_empty() { Vec::new() } else { direct }, crates),
+        [_] if differ(base).is_empty() => (checks, Vec::new(), crates),
+        [_] => {
+            crates.extend(direct_crates);
+            (checks, direct, crates)
+        }
         _ => (checks, every().0, every().1),
     }
 }
 
-/// The harness crates that the version before #97 named for two commits, whatever else changed.
-fn crates_before(history: &History, base: usize, head: usize) -> Vec<&'static str> {
+/// The harness crates that a comparison of these two commits names at least, whatever else changed.
+fn crates_between(history: &History, from: usize, head: usize) -> Vec<&'static str> {
     let at_head = &history.files[head];
-    let touched = |from: &str| PLACES.iter().any(|path| path.starts_with(from) && history.files[base].get(path) != at_head.get(path));
+    let touched = |place: &str| PLACES.iter().any(|path| path.starts_with(place) && history.files[from].get(path) != at_head.get(path));
     harnesses(at_head).into_iter().filter(|(_, src)| touched("Cargo.lock") || touched(src)).map(|(name, _)| name).collect()
 }
 
@@ -4355,7 +4395,8 @@ fn no_generated_history_skips_a_check_that_it_needs_6() {
 }
 
 /// On random configs, histories, clones and events: whenever `plan` runs the Kani check, `kani` names a crate if there is
-/// one, and it names each one that the version before #97 did.
+/// one, and it names each one that the change since the merge base touches; in a shallow clone, or without a single merge
+/// base, each one that the two commits differ in.
 fn judge_generated_configs(number: u32) {
     let mut state = u64::from(number);
     let mut random = |n: usize| {
@@ -4412,8 +4453,12 @@ fn judge_generated_configs(number: u32) {
         assert!(!refused || named.len() == every.len(), "a refused change needs every crate: {what}");
         let runs = plan == "kani=true\n";
         assert!(!runs || every.is_empty() || !named.is_empty(), "the check runs and proves nothing: {what}");
-        for name in crates_before(&history, base, head) {
-            assert!(named.contains(&name), "{name} was named before: {what}");
+        let from = match history.forks(base, head)[..] {
+            [fork] if here == &root => fork,
+            _ => base,
+        };
+        for name in crates_between(&history, from, head) {
+            assert!(named.contains(&name), "{name} changed: {what}");
         }
         let kind = match (refused, runs) {
             (true, _) => 3,

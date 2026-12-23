@@ -116,8 +116,10 @@ every harness crate, a push classifies its diff (a rename counts at its old path
 included, runs none. For a push and for `--paths` it lists every harness crate where `plan` would run everything: the config, a
 path in `full` or a path without a rule changed, no change was found, the two commits have none in common, or the change takes too
 long to look at. A file without a rule in a strict config, for which `plan` is exit 2, does the same. So if a push's `plan` runs
-the `kani` check, the list is empty only when no crate has a harness. It can name more than `plan` asks for: it counts what
-`--base` gained since the branch left it, and a change to a workflow in another job's block. After a forced push see Limits.
+the `kani` check, the list is empty only when no crate has a harness. As for `plan`, `--base` is where the branch left it, their
+merge base, so what `--base` gained since doesn't count, unless it is a change of the config. It can
+name more than `plan` asks for: a change to a workflow in another job's block counts. For a shallow clone, two merge bases or a
+forced push see Limits.
 
 In commits mode, a change to a workflow file is scoped to the job asking, when GitHub names that job
 (`$GITHUB_JOB`) and its workflow (`$GITHUB_WORKFLOW_REF`): an edit outside the job's block, and the blocks
