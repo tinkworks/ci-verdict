@@ -3682,6 +3682,201 @@ fn kani_finds_a_harness_written_as_cfg_attr() {
     assert_eq!(kani_run(&root, &["kani", "--base", "HEAD~2", "--head", "HEAD^", "--event", "push"]).1, "kani=none\n");
 }
 
+const LFS_POINTER: &str =
+    "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n";
+
+/// #90: a file in Git LFS is committed as a pointer, which says nothing about what the file contains.
+#[test]
+fn an_lfs_pointer_may_hold_anything() {
+    let root = repo_of("lfs", &[("ci-verdict.toml", AT_HEAD_CONFIG), ("src/l.rs", "fn l() {}\n"), ("crates/a/src/lib.rs", "fn a() {}\n")]);
+    commit(&root, &[("src/l.rs", Some(LFS_POINTER))]);
+    let plan = |args: &[&str]| ci_verdict_err(&root, &[&["plan", "--check", "loom", "--check", "kani"], args].concat());
+    let (code, out, err) = plan(&["--base", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(0), "loom=true\nkani=false\n"), "{err}");
+    assert!(err.contains("can't read src/l.rs"), "{err}");
+    // A checkout without Git LFS has the pointer, and one with it has the text, which `--paths` reads.
+    let listed = || plan_paths(&root, "src/l.rs\n", &["--check", "loom"], None).1;
+    assert_eq!(listed(), "loom=true\n");
+    std::fs::write(root.join("src/l.rs"), "fn l() {}\n").expect("write");
+    assert_eq!(listed(), "loom=false\n");
+    // A Rust file that is a pointer may have a harness, in the checkout and at --head; another file may not.
+    commit(&root, &[("crates/a/src/lib.rs", Some(LFS_POINTER)), ("crates/a/src/logo.png", Some(LFS_POINTER))]);
+    commit(&root, &[("crates/a/src/lib.rs", Some("fn a() {}\n"))]);
+    assert_eq!(kani_run(&root, &["kani", "--all"]).1, "kani=\n");
+    assert_eq!(kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", "HEAD^"]).1, "kani=a\n");
+    git(&root, &["checkout", "-q", "HEAD^"]);
+    assert_eq!(kani_run(&root, &["kani", "--all"]).1, "kani=a\n");
+}
+
+/// #90: without `--head`, `contains` reads the files as `HEAD` has them, not as the work tree does.
+#[test]
+fn contains_reads_head_and_not_a_dirty_work_tree() {
+    let root = repo_of("contains_dirty", &[("ci-verdict.toml", AT_HEAD_CONFIG), ("src/l.rs", "fn l() {}\n")]);
+    let plan = || ci_verdict_err(&root, &["plan", "--base", "HEAD^", "--check", "loom"]).1;
+    commit(&root, &[("src/l.rs", Some("#[cfg(loom)]\nfn l() {}\n"))]);
+    std::fs::write(root.join("src/l.rs"), "fn l() {}\n").expect("write");
+    assert_eq!(plan(), "loom=true\n", "taken out, not committed");
+    std::fs::remove_file(root.join("src/l.rs")).expect("remove");
+    assert_eq!(plan(), "loom=true\n", "deleted, not committed");
+    commit(&root, &[("src/l.rs", Some("fn m() {}\n"))]);
+    std::fs::write(root.join("src/l.rs"), "#[cfg(loom)]\nfn m() {}\n").expect("write");
+    git(&root, &["add", "-A"]);
+    assert_eq!(plan(), "loom=false\n", "added, not committed");
+}
+
+/// #90: a harness written as `#[proof]`, and one that a macro from elsewhere makes, marked by a comment.
+#[test]
+fn kani_finds_a_harness_by_an_import_or_a_comment() {
+    let root = kani_repo("kani_import", false);
+    commit(&root, &[("crates/proved/src/lib.rs", Some("use kani::{any, proof};\n#[proof]\nfn check() {}\n"))]);
+    commit(&root, &[("apps/none/src/main.rs", Some("// The macro makes harnesses: cfg(kani)\nmacros::prove!(main);\n"))]);
+    commit(&root, &[("Cargo.lock", Some("lock\n"))]);
+    for head in ["HEAD", "HEAD^"] {
+        assert_eq!(kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", head]).1, "kani=proved none\n");
+    }
+    assert_eq!(kani_run(&root, &["kani", "--base", "HEAD~3", "--head", "HEAD~2", "--event", "push"]).1, "kani=proved\n");
+}
+
+/// #90: a link in the place of a crate is followed in the commit as in the checkout, and as its files change under another
+/// name, its harnesses run for every change.
+#[cfg(unix)]
+#[test]
+fn a_crate_that_is_a_link_is_followed() {
+    use std::os::unix::fs::symlink;
+    let config = "nothing = ['docs/**', '**/*.rs', 'crates/*']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n";
+    let root = repo_of(
+        "kani_links",
+        &[
+            ("ci-verdict.toml", config),
+            ("crates/own/src/lib.rs", "#[cfg(kani)] mod p {}\n"),
+            ("vendor/plain/src/lib.rs", "fn p() {}\n"),
+            ("docs/a.md", "a\n"),
+        ],
+    );
+    symlink("../docs/a.md", root.join("crates/README.md")).expect("symlink");
+    symlink("../vendor/plain", root.join("crates/linked")).expect("symlink");
+    symlink("linked", root.join("crates/again")).expect("symlink");
+    commit(&root, &[("docs/a.md", Some("b\n"))]);
+    // The same answer for the checkout's commit and, one commit later, for the same commit read from git.
+    let judge = |want: &str, run: bool| {
+        for head in ["HEAD", "HEAD^"] {
+            let base = format!("{head}^");
+            let (code, out, err) = kani_run(&root, &["kani", "--event", "push", "--base", &base, "--head", head]);
+            assert_eq!((code, out), (Some(0), format!("kani={want}\n")), "{head}: {err}");
+            let (code, out, err) = ci_verdict_err(&root, &["plan", "--check", "kani", "--base", &base, "--head", head]);
+            assert_eq!((code, out), (Some(0), format!("kani={run}\n")), "{head}: {err}");
+            if head == "HEAD" {
+                commit(&root, &[("docs/later.md", Some(&git_line(&root, &["rev-parse", "HEAD"])))]);
+            }
+        }
+    };
+    // No link leads to a harness: only a change of `own` would need Kani.
+    judge("", false);
+    // A first harness where the links lead.
+    commit(&root, &[("vendor/plain/src/lib.rs", Some("#[cfg(kani)] mod p {}\n"))]);
+    judge("again linked", true);
+    // Any other change could be one to their files.
+    commit(&root, &[("docs/a.md", Some("c\n"))]);
+    judge("again linked", true);
+    commit(&root, &[("crates/own/src/lib.rs", Some("#[cfg(kani)] mod q {}\n"))]);
+    judge("own again linked", true);
+    // A link that git can't follow in the commit is exit 2 there, and names the link.
+    symlink("../../elsewhere", root.join("crates/outside")).expect("symlink");
+    commit(&root, &[("docs/a.md", Some("d\n"))]);
+    commit(&root, &[("docs/a.md", Some("e\n"))]);
+    let (code, out, err) = kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("crates/outside is a link") && err.contains("check out --head"), "{err}");
+    // And so are more links than it follows.
+    std::fs::remove_file(root.join("crates/outside")).expect("remove");
+    for i in 0..99 {
+        symlink("../vendor/plain", root.join(format!("crates/l{i}"))).expect("symlink");
+    }
+    commit(&root, &[("docs/a.md", Some("f\n"))]);
+    commit(&root, &[("docs/a.md", Some("g\n"))]);
+    let (code, out, err) = kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("more than 100 links to folders"), "{err}");
+}
+
+/// #90: a crate's `src/` that is a link, or that a link to the crate leads to through another one, is listed in the commit too.
+#[cfg(unix)]
+#[test]
+fn a_src_that_is_a_link_is_followed() {
+    use std::os::unix::fs::symlink;
+    let config = "nothing = ['docs/**', '**/*.rs', 'crates/**', 'vendor/**']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n";
+    let harness = "#[cfg(kani)] mod p {}\n";
+    let root = repo_of(
+        "kani_src_links",
+        &[("ci-verdict.toml", config), ("deep/lib.rs", harness), ("vendor/v/Cargo.toml", "\n"), ("crates/s/Cargo.toml", "\n")],
+    );
+    symlink("../../deep", root.join("crates/s/src")).expect("symlink");
+    symlink("../../deep", root.join("vendor/v/src")).expect("symlink");
+    symlink("../vendor/v", root.join("crates/l")).expect("symlink");
+    commit(&root, &[("docs/a.md", Some("a\n"))]);
+    commit(&root, &[("docs/a.md", Some("b\n"))]);
+    let check = |head: &str| {
+        let base = format!("{head}^");
+        let (code, out, err) = kani_run(&root, &["kani", "--event", "push", "--base", &base, "--head", head]);
+        assert_eq!((code, out.as_str()), (Some(0), "kani=l s\n"), "{head}: {err}");
+        let (code, out, err) = ci_verdict_err(&root, &["plan", "--check", "kani", "--base", &base, "--head", head]);
+        assert_eq!((code, out.as_str()), (Some(0), "kani=true\n"), "{head}: {err}");
+    };
+    check("HEAD");
+    commit(&root, &[("docs/a.md", Some("c\n"))]);
+    check("HEAD^");
+}
+
+/// #90: git takes a carriage return off the end of a question, so a link with one in its name would be taken for another.
+#[cfg(unix)]
+#[test]
+fn a_link_with_a_carriage_return_in_its_name_is_refused() {
+    let root = repo_of(
+        "kani_cr_link",
+        &[("ci-verdict.toml", KANI_CONFIG), ("vendor/v/src/lib.rs", "#[cfg(kani)] mod p {}\n"), ("crates/l", "x\n")],
+    );
+    std::os::unix::fs::symlink("../vendor/v", root.join("crates/l\r")).expect("symlink");
+    commit(&root, &[("docs/a.md", Some("a\n"))]);
+    commit(&root, &[("docs/a.md", Some("b\n"))]);
+    let (code, out, err) = kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+}
+
+/// #90: git answers with the whole target of a link that leads outside. One longer than a pipe holds must not keep it, and so
+/// this command, from ending.
+#[test]
+fn a_link_with_a_long_target_ends() {
+    let root = repo_of("kani_long_link", &[("ci-verdict.toml", KANI_CONFIG), ("target", &format!("/{}", "a".repeat(80_000)))]);
+    let oid = git_line(&root, &["rev-parse", "HEAD:target"]);
+    // Only in the index: no file system has to take such a link.
+    git(&root, &["update-index", "--add", "--cacheinfo", &format!("120000,{oid},crates/x")]);
+    git(&root, &["commit", "-qm", "link"]);
+    git(&root, &["rm", "-q", "--cached", "crates/x"]);
+    git(&root, &["commit", "-qm", "gone"]);
+    for args in [&["kani", "--event", "push"][..], &["plan"]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        command.args(args).args(["--base", "HEAD~2", "--head", "HEAD^"]).current_dir(&root);
+        for name in ["GITHUB_OUTPUT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"] {
+            command.env_remove(name);
+        }
+        let null = std::process::Stdio::null;
+        let mut child = command.stdin(null()).stdout(std::process::Stdio::piped()).stderr(null()).spawn().expect("run ci-verdict");
+        // Its output ends when it does.
+        let mut stdout = child.stdout.take().expect("stdout");
+        let (ended, end) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || ended.send(std::io::copy(&mut stdout, &mut std::io::sink())));
+        let in_time = end.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
+        if !in_time {
+            // Its git then ends too: nobody has the other ends of its pipes.
+            child.kill().expect("kill");
+        }
+        let status = child.wait().expect("wait");
+        let _ = reader.join();
+        assert!(in_time, "{args:?} didn't end");
+        assert_eq!(status.code(), Some(2), "{args:?}");
+    }
+}
+
 /// #83: a pattern starting with `!`, written as in GitHub's `paths:`, is a config error, not a name that matches nothing.
 #[test]
 fn a_pattern_starting_with_a_bang_is_a_config_error() {

@@ -70,7 +70,14 @@ fn entry(mode: &str, oid: &str, path: &[u8]) -> anyhow::Result<Entry> {
     Ok(Entry { mode: mode.to_owned(), oid: oid.to_owned(), path: String::from_utf8_lossy(path).into_owned(), exact })
 }
 
-/// One `git cat-file --batch`, asked for one object at a time.
+/// Whether `text` is what Git LFS commits in place of a file: a pointer, which says nothing about what the file contains.
+/// Its first line names one of the versions that Git LFS reads, after any white space.
+pub(crate) fn is_lfs_pointer(text: &str) -> bool {
+    let versions = ["https://git-lfs.github.com/spec/", "https://hawser.github.com/spec/", "http://git-media.io/v/"];
+    text.trim_start().strip_prefix("version ").is_some_and(|rest| versions.iter().any(|version| rest.starts_with(version)))
+}
+
+/// One `git cat-file`, asked for one object at a time.
 pub(crate) struct Blobs {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -79,10 +86,20 @@ pub(crate) struct Blobs {
 
 impl Blobs {
     pub(crate) fn start(dir: &Path) -> anyhow::Result<Self> {
+        Self::with(dir, &["--batch"])
+    }
+
+    /// For [`Blobs::target`] rather than [`Blobs::read`].
+    pub(crate) fn links(dir: &Path) -> anyhow::Result<Self> {
+        Self::with(dir, &["--batch-check", "--follow-symlinks"])
+    }
+
+    fn with(dir: &Path, how: &[&str]) -> anyhow::Result<Self> {
         let mut child = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["cat-file", "--batch"])
+            .arg("cat-file")
+            .args(how)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -93,14 +110,32 @@ impl Blobs {
         Ok(Self { child, stdin: Some(stdin), stdout })
     }
 
+    /// The first line of the answer about `object`.
+    fn ask(&mut self, object: &str) -> anyhow::Result<String> {
+        let stdin = self.stdin.as_mut().context("git cat-file: closed")?;
+        writeln!(stdin, "{object}").and_then(|()| stdin.flush()).context("ask git cat-file")?;
+        let mut header = String::new();
+        self.stdout.read_line(&mut header).context("read git cat-file")?;
+        Ok(header.strip_suffix('\n').context("git cat-file: no answer")?.to_owned())
+    }
+
+    /// Where the link at `path` in `tree` leads, through any further links: the id of a folder, or `None` for a file. It is
+    /// an error if git finds neither in the tree, as for a link that leads outside it, nowhere or into a submodule.
+    pub(crate) fn target(&mut self, tree: &str, path: &str) -> anyhow::Result<Option<String>> {
+        // Git ends a question at a newline, and drops a carriage return before it.
+        ensure!(!path.contains(['\n', '\r']), "a link with a line break in its name");
+        let answer = self.ask(&format!("{tree}:{path}"))?;
+        match answer.split(' ').collect::<Vec<_>>()[..] {
+            [oid, "tree", _] if oid.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(oid.to_owned())),
+            [oid, "blob", _] if oid.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(None),
+            _ => anyhow::bail!("git cat-file: `{answer}`"),
+        }
+    }
+
     /// The blob `oid`: `None` when it has more than `limit` bytes. Anything git doesn't give as a blob is an error.
     pub(crate) fn read(&mut self, oid: &str, limit: Option<u64>) -> anyhow::Result<Option<Vec<u8>>> {
         ensure!(oid.bytes().all(|b| b.is_ascii_hexdigit()), "`{oid}` isn't an object id");
-        let stdin = self.stdin.as_mut().context("git cat-file: closed")?;
-        writeln!(stdin, "{oid}").and_then(|()| stdin.flush()).context("ask git cat-file")?;
-        let mut header = String::new();
-        self.stdout.read_line(&mut header).context("read git cat-file")?;
-        let header = header.strip_suffix('\n').context("git cat-file: no answer")?;
+        let header = self.ask(oid)?;
         let [got, kind, size] = header.split(' ').collect::<Vec<_>>()[..] else {
             anyhow::bail!("git cat-file: `{header}` for {oid}");
         };
@@ -124,8 +159,9 @@ impl Blobs {
 
 impl Drop for Blobs {
     fn drop(&mut self) {
-        // Closing its input ends it.
+        // Closing its input isn't enough: after an answer that wasn't read to its end, it may still be writing.
         drop(self.stdin.take());
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -152,6 +188,17 @@ mod tests {
             assert!(parse_raw_diff(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
         assert_eq!(parse_raw_diff(b"").expect("empty"), []);
+    }
+
+    #[test]
+    fn an_lfs_pointer_is_told_by_its_first_line() {
+        for version in ["https://git-lfs.github.com/spec/v1", "https://hawser.github.com/spec/v1", "http://git-media.io/v/2"] {
+            assert!(is_lfs_pointer(&format!("version {version}\noid sha256:{A}\nsize 12\n")), "{version}");
+        }
+        assert!(is_lfs_pointer("\n version https://git-lfs.github.com/spec/v1\r\n"), "Git LFS trims it too");
+        for text in ["", "version 1\n", "// version https://git-lfs.github.com/spec/v1\n", "https://git-lfs.github.com/spec/v1\n"] {
+            assert!(!is_lfs_pointer(text), "{text}");
+        }
     }
 
     #[test]
