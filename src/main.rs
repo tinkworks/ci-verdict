@@ -2053,7 +2053,7 @@ fn harness_crates_at(head: Option<&str>) -> anyhow::Result<kani::Harnesses> {
     let top = kani_top()?;
     match head {
         Some(head) if !is_checkout(head)? => {
-            let out = git_in(&top, &["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", head, "--", "crates", "apps"])?;
+            let out = git_in(&top, &["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", head, "crates", "apps"])?;
             ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
             let entries = blobs::parse_ls_tree(&out.stdout)?;
             let mut blobs = blobs::Blobs::start(&top)?;
@@ -2067,7 +2067,8 @@ fn harness_crates_at(head: Option<&str>) -> anyhow::Result<kani::Harnesses> {
                 followed += 1;
                 ensure!(followed <= MAX_LINKS, "more than {MAX_LINKS} links to folders");
                 let only = if only_src { &["src"][..] } else { &[] };
-                let out = git_in(&top, &[&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &folder, "--"][..], only].concat())?;
+                // Without a `--`: after `--end-of-options` git takes it for a path, and lists only that.
+                let out = git_in(&top, &[&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &folder][..], only].concat())?;
                 ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
                 blobs::parse_ls_tree(&out.stdout).map(Some)
             };

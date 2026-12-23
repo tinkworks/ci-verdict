@@ -122,7 +122,8 @@ impl Blobs {
     /// Where the link at `path` in `tree` leads, through any further links: the id of a folder, or `None` for a file. It is
     /// an error if git finds neither in the tree, as for a link that leads outside it, nowhere or into a submodule.
     pub(crate) fn target(&mut self, tree: &str, path: &str) -> anyhow::Result<Option<String>> {
-        ensure!(!path.contains('\n'), "a link with a newline in its name");
+        // Git ends a question at a newline, and drops a carriage return before it.
+        ensure!(!path.contains(['\n', '\r']), "a link with a line break in its name");
         let answer = self.ask(&format!("{tree}:{path}"))?;
         match answer.split(' ').collect::<Vec<_>>()[..] {
             [oid, "tree", _] if oid.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(oid.to_owned())),
@@ -158,8 +159,9 @@ impl Blobs {
 
 impl Drop for Blobs {
     fn drop(&mut self) {
-        // Closing its input ends it.
+        // Closing its input isn't enough: after an answer that wasn't read to its end, it may still be writing.
         drop(self.stdin.take());
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }

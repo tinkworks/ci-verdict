@@ -3799,6 +3799,84 @@ fn a_crate_that_is_a_link_is_followed() {
     assert!(err.contains("more than 100 links to folders"), "{err}");
 }
 
+/// #90: a crate's `src/` that is a link, or that a link to the crate leads to through another one, is listed in the commit too.
+#[cfg(unix)]
+#[test]
+fn a_src_that_is_a_link_is_followed() {
+    use std::os::unix::fs::symlink;
+    let config = "nothing = ['docs/**', '**/*.rs', 'crates/**', 'vendor/**']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n";
+    let harness = "#[cfg(kani)] mod p {}\n";
+    let root = repo_of(
+        "kani_src_links",
+        &[("ci-verdict.toml", config), ("deep/lib.rs", harness), ("vendor/v/Cargo.toml", "\n"), ("crates/s/Cargo.toml", "\n")],
+    );
+    symlink("../../deep", root.join("crates/s/src")).expect("symlink");
+    symlink("../../deep", root.join("vendor/v/src")).expect("symlink");
+    symlink("../vendor/v", root.join("crates/l")).expect("symlink");
+    commit(&root, &[("docs/a.md", Some("a\n"))]);
+    commit(&root, &[("docs/a.md", Some("b\n"))]);
+    let check = |head: &str| {
+        let base = format!("{head}^");
+        let (code, out, err) = kani_run(&root, &["kani", "--event", "push", "--base", &base, "--head", head]);
+        assert_eq!((code, out.as_str()), (Some(0), "kani=l s\n"), "{head}: {err}");
+        let (code, out, err) = ci_verdict_err(&root, &["plan", "--check", "kani", "--base", &base, "--head", head]);
+        assert_eq!((code, out.as_str()), (Some(0), "kani=true\n"), "{head}: {err}");
+    };
+    check("HEAD");
+    commit(&root, &[("docs/a.md", Some("c\n"))]);
+    check("HEAD^");
+}
+
+/// #90: git takes a carriage return off the end of a question, so a link with one in its name would be taken for another.
+#[cfg(unix)]
+#[test]
+fn a_link_with_a_carriage_return_in_its_name_is_refused() {
+    let root = repo_of(
+        "kani_cr_link",
+        &[("ci-verdict.toml", KANI_CONFIG), ("vendor/v/src/lib.rs", "#[cfg(kani)] mod p {}\n"), ("crates/l", "x\n")],
+    );
+    std::os::unix::fs::symlink("../vendor/v", root.join("crates/l\r")).expect("symlink");
+    commit(&root, &[("docs/a.md", Some("a\n"))]);
+    commit(&root, &[("docs/a.md", Some("b\n"))]);
+    let (code, out, err) = kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", "HEAD^"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+}
+
+/// #90: git answers with the whole target of a link that leads outside. One longer than a pipe holds must not keep it, and so
+/// this command, from ending.
+#[test]
+fn a_link_with_a_long_target_ends() {
+    let root = repo_of("kani_long_link", &[("ci-verdict.toml", KANI_CONFIG), ("target", &format!("/{}", "a".repeat(80_000)))]);
+    let oid = git_line(&root, &["rev-parse", "HEAD:target"]);
+    // Only in the index: no file system has to take such a link.
+    git(&root, &["update-index", "--add", "--cacheinfo", &format!("120000,{oid},crates/x")]);
+    git(&root, &["commit", "-qm", "link"]);
+    git(&root, &["rm", "-q", "--cached", "crates/x"]);
+    git(&root, &["commit", "-qm", "gone"]);
+    for args in [&["kani", "--event", "push"][..], &["plan"]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ci-verdict"));
+        command.args(args).args(["--base", "HEAD~2", "--head", "HEAD^"]).current_dir(&root);
+        for name in ["GITHUB_OUTPUT", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"] {
+            command.env_remove(name);
+        }
+        let null = std::process::Stdio::null;
+        let mut child = command.stdin(null()).stdout(std::process::Stdio::piped()).stderr(null()).spawn().expect("run ci-verdict");
+        // Its output ends when it does.
+        let mut stdout = child.stdout.take().expect("stdout");
+        let (ended, end) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || ended.send(std::io::copy(&mut stdout, &mut std::io::sink())));
+        let in_time = end.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
+        if !in_time {
+            // Its git then ends too: nobody has the other ends of its pipes.
+            child.kill().expect("kill");
+        }
+        let status = child.wait().expect("wait");
+        let _ = reader.join();
+        assert!(in_time, "{args:?} didn't end");
+        assert_eq!(status.code(), Some(2), "{args:?}");
+    }
+}
+
 /// #83: a pattern starting with `!`, written as in GitHub's `paths:`, is a config error, not a name that matches nothing.
 #[test]
 fn a_pattern_starting_with_a_bang_is_a_config_error() {
