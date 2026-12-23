@@ -56,6 +56,7 @@ impl Search<'_> {
     }
 
     /// Takes back the steps that are left, and says how many.
+    #[cfg(test)]
     pub(crate) fn take_back(&mut self) -> usize {
         std::mem::take(&mut self.steps)
     }

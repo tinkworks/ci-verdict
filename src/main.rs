@@ -61,8 +61,9 @@ enum Cmd {
     /// Print `kani=<crates>`: the crates whose Kani harnesses an event runs, and append it to `$GITHUB_OUTPUT`. Where `plan`
     /// would run everything, these are all of them.
     Kani {
-        /// The commit the change is compared with. Where a GitHub run is for a forced push over it, what changed since
-        /// `--head` left it counts too. Required unless `--paths` or `--all`.
+        /// The commit the change is compared with: where `--head` left it, their merge base, as `git diff base...head`.
+        /// Where a GitHub run is for a forced push over it, what differs from that commit itself counts too. Required
+        /// unless `--paths` or `--all`.
         #[arg(long, required_unless_present_any = ["all", "paths"], conflicts_with = "all")]
         base: Option<String>,
         /// Defaults to HEAD.
@@ -2002,14 +2003,13 @@ fn kani_cmd(
 }
 
 /// The harness crates that a change needs: every one where `plan` would run everything, and also where a strict config
-/// makes it refuse the change. Beside the files that `plan` judges, a branch behind `--base` is charged for what differs from
-/// `--base` itself.
+/// makes it refuse the change. It judges the files that `plan` judges, but scopes no workflow change to a job.
 fn kani_changed(config: &Config, path: &Path, paths: Option<&Path>, base: Option<&str>, head: Option<&str>) -> anyhow::Result<Vec<String>> {
     let every = harness_crates_at(head)?;
     let own = in_work_tree(path)?;
     let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
-    let (changed, behind) = match compare(paths, base, head, &is_own)? {
-        Compared::Files { changed, behind, unsure, .. } if everything(&changed, unsure, &is_own).is_none() => (changed, behind),
+    let changed = match compare(paths, base, head, &is_own)? {
+        Compared::Files { changed, unsure, .. } if everything(&changed, unsure, &is_own).is_none() => changed,
         Compared::Everything(_) | Compared::Files { .. } => return Ok(every),
     };
     let mut steps = config.steps(&changed);
@@ -2017,16 +2017,7 @@ fn kani_changed(config: &Config, path: &Path, paths: Option<&Path>, base: Option
     if config.strict() && !uncovered(&mut steps, changed.clone(), &is_own).is_ok_and(|none| none.is_empty()) {
         return Ok(every);
     }
-    let mut needed = steps.kani_crates(&changed, &every);
-    if let Some(behind) = behind.filter(|behind| !behind.is_empty()) {
-        steps.restart(&behind);
-        for name in steps.kani_crates(&behind, &every) {
-            if !needed.contains(&name) {
-                needed.push(name);
-            }
-        }
-    }
-    Ok(needed)
+    Ok(steps.kani_crates(&changed, &every))
 }
 
 /// The top of the work tree, where the harness crates live.

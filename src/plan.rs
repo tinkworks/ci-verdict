@@ -541,14 +541,6 @@ impl Steps<'_> {
         }
     }
 
-    /// Starts again for these paths, with the steps [`Config::steps`] would give for them, but no more than what the
-    /// command hasn't taken yet of its 128 million. Steps that ran out stay out.
-    pub fn restart<P: AsRef<str>>(&mut self, paths: &[P]) {
-        self.granted = self.granted.saturating_sub(self.search.take_back());
-        self.grant(BASE_STEPS);
-        self.more(paths);
-    }
-
     fn grant(&mut self, steps: usize) {
         let steps = steps.min(MAX_STEPS.saturating_sub(self.granted));
         self.granted = self.granted.saturating_add(steps);
@@ -1037,23 +1029,5 @@ mod tests {
         let mut steps = config.steps(&paths);
         let looked = paths.iter().take_while(|path| steps.covers(path).is_some()).count();
         assert!((looked * cost..(looked + 1) * cost).contains(&128_000_000), "{looked} paths of {cost} steps");
-    }
-
-    /// A second comparison has the steps it would have alone, without those that the first left, and the two together have
-    /// no more than one command has.
-    #[test]
-    fn steps_that_start_again_are_no_more_than_a_command_has() {
-        let config = Config::parse(CONFIG).unwrap();
-        let few = ["Cargo.lock"];
-        let alone = config.steps(&few).search.take_back();
-        let mut steps = config.steps(&["a".repeat(10_000)]);
-        assert_eq!(steps.covers("Cargo.lock"), Some(true));
-        steps.restart(&few);
-        assert!(steps.granted > alone, "the first took some");
-        assert_eq!(steps.search.take_back(), alone);
-        // One that took all but a thousand.
-        let mut steps = Steps { config: &config, search: config.globs.search(0), granted: MAX_STEPS - 1000 };
-        steps.restart(&few);
-        assert_eq!((steps.search.take_back(), steps.granted), (1000, MAX_STEPS));
     }
 }
