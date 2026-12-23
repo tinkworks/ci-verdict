@@ -80,9 +80,9 @@ contents hold a substring, whatever its path. The library's `Config::plan` sees 
 check runs there; the command reads the changed files as they are at `--head` (`HEAD` if not given), from git's
 object store whatever is checked out, or in the work tree for `--paths`. When two commits are compared, a
 file is read up to 1 MiB: a larger, unreadable or non-UTF-8 file, a link or a submodule counts as maybe
-containing one, so the check runs; a deleted file holds nothing; and a file whose name isn't UTF-8 is read
-too. With `--paths`, a link is read through to its target, and a name that isn't UTF-8 is exit 2.
-`contains` covers no
+containing one, so the check runs, and so does a file in Git LFS, which git has only a pointer to; a deleted file
+holds nothing; and a file whose name isn't UTF-8 is read too. With `--paths`, a link is read through to its target,
+a file in Git LFS is read if the checkout has its text, and a name that isn't UTF-8 is exit 2. `contains` covers no
 path: it is no rule for `strict`, and stops no file from running everything.
 
 A `kani` check is the stable name for the crates with Kani harnesses, so a crate gaining its first harness
@@ -97,11 +97,17 @@ paths = ["ci/tools.txt", "scripts/verify.sh", "Cargo.lock"]   # optional: change
 At most one check may set `kani`, and not with `always`, `crates` or `contains`. `plan` finds the harness
 crates in the checkout, or in the tree of `--head` when that isn't the checkout's — a crate under `crates/` or
 `apps/` with a line under its `src/` that holds `cfg(` or `cfg_attr(` and later the word `kani` (`#[cfg(kani)]`,
-`#[cfg_attr(kani, kani::proof)]` and their nested forms), or the attribute `kani::proof` or
-`kani::proof_for_contract` under any condition — and runs the check for every one of them when a `paths` file
-changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
+`#[cfg_attr(kani, kani::proof)]` and their nested forms), the attribute `kani::proof` or
+`kani::proof_for_contract` under any condition, or an import such as `use kani::{any, proof};` or
+`use kani as k;` — and runs the check for every one of them when a `paths` file changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
 `false`, unless everything runs. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
 covers no path beyond its `paths`, as `contains` does not.
+
+A harness that a macro from another crate makes can't be seen. Put a comment with `cfg(kani)` in the `src/` of the crate that
+calls it: a comment counts, too. So does a `.rs` file that is a Git LFS pointer, as its text isn't known. A crate's folder, or its
+`src/`, can be a link. Its files then change under the name they have where the link leads, so if it has harnesses, they run for
+every change, but in `plan` not for an edit that is only to other jobs of the workflow. In the tree of `--head`, a submodule there, or a link to one, out of the repository or to nothing, is exit 2, and so
+are more than 100 links to folders.
 
 `kani` prints the same list on its own, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`:
 

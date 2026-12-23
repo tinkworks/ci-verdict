@@ -289,6 +289,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             // Without a change to judge, no crate needs to be found, and they are anywhere.
             let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
             let workflow_readers = settings.workflow_readers.clone();
+            let kani_check = settings.check.iter().find(|(_, check)| check.kani).map(|(name, _)| name.clone());
             let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
                 // A name becomes an output's name, and a quoted TOML key can hold a newline or `=`.
@@ -345,7 +346,13 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                 let mut plan = |changed: &[String]| match everything(changed, unsure, &is_own) {
                     Some(why) => config.all(&why),
                     None => match &harness {
-                        Some(crates) => steps.plan_with_contents_and_kani(changed, &read, crates),
+                        Some(found) => {
+                            let mut plan = steps.plan_with_contents_and_kani(changed, &read, &found.names);
+                            if let Some(check) = kani_check.as_ref().and_then(|name| plan.checks.get_mut(name)) {
+                                run_linked(check, &found.linked);
+                            }
+                            plan
+                        }
                         None => steps.plan_with_contents(changed, &read),
                     },
                 };
@@ -1674,6 +1681,15 @@ impl Crates<'_> {
     }
 }
 
+/// Runs the `kani` check for harness crates that are links, whatever changed: git names a change to their files where the
+/// link leads, which may be through more links, so the paths don't say whether they changed.
+fn run_linked(check: &mut ci_verdict::Check, linked: &[String]) {
+    if !check.run && !linked.is_empty() {
+        check.run = true;
+        check.why = format!("a crate with Kani harnesses that is a link runs for every change: {}", linked.join(" "));
+    }
+}
+
 /// Prints the plan, as JSON or as the answers for `check`.
 fn finish(plan: &Plan, check: &[String]) -> anyhow::Result<ExitCode> {
     if check.is_empty() {
@@ -1990,7 +2006,7 @@ fn kani_cmd(
     kani_top()?;
     let event = flag_or_env(event, "EVENT").unwrap_or_default();
     let selected = if all || (paths.is_none() && event.ends_with("_dispatch")) {
-        harness_crates_at(head.as_deref())?
+        harness_crates_at(head.as_deref())?.names
     } else if paths.is_some() || event == "push" {
         kani_changed(&config, &path, paths.as_deref(), base.as_deref(), head.as_deref())?
     } else {
@@ -2003,21 +2019,25 @@ fn kani_cmd(
 }
 
 /// The harness crates that a change needs: every one where `plan` would run everything, and also where a strict config
-/// makes it refuse the change. It judges the files that `plan` judges, but scopes no workflow change to a job.
+/// makes it refuse the change, and always those that are links. It judges the files that `plan` judges, but scopes no workflow change to a job.
 fn kani_changed(config: &Config, path: &Path, paths: Option<&Path>, base: Option<&str>, head: Option<&str>) -> anyhow::Result<Vec<String>> {
     let every = harness_crates_at(head)?;
     let own = in_work_tree(path)?;
     let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
     let changed = match compare(paths, base, head, &is_own)? {
         Compared::Files { changed, unsure, .. } if everything(&changed, unsure, &is_own).is_none() => changed,
-        Compared::Everything(_) | Compared::Files { .. } => return Ok(every),
+        Compared::Everything(_) | Compared::Files { .. } => return Ok(every.names),
     };
     let mut steps = config.steps(&changed);
     // `plan` spends steps on this too, so it can run out of them where a list alone wouldn't.
     if config.strict() && !uncovered(&mut steps, changed.clone(), &is_own).is_ok_and(|none| none.is_empty()) {
-        return Ok(every);
+        return Ok(every.names);
     }
-    Ok(steps.kani_crates(&changed, &every))
+    let mut needed = steps.kani_crates(&changed, &every.names);
+    // As `run_linked` for `plan`.
+    let linked: Vec<String> = every.linked.into_iter().filter(|name| !needed.contains(name)).collect();
+    needed.extend(linked);
+    Ok(needed)
 }
 
 /// The top of the work tree, where the harness crates live.
@@ -2027,7 +2047,9 @@ fn kani_top() -> anyhow::Result<PathBuf> {
 
 /// The crates with Kani harnesses at `head`: in the checkout when `head` is none or has the checkout's tree, else in the
 /// tree of `head`, read from git, as `contains` reads it.
-fn harness_crates_at(head: Option<&str>) -> anyhow::Result<Vec<String>> {
+fn harness_crates_at(head: Option<&str>) -> anyhow::Result<kani::Harnesses> {
+    /// Links to folders that are followed: each costs a run of git.
+    const MAX_LINKS: usize = 100;
     let top = kani_top()?;
     match head {
         Some(head) if !is_checkout(head)? => {
@@ -2035,11 +2057,32 @@ fn harness_crates_at(head: Option<&str>) -> anyhow::Result<Vec<String>> {
             ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
             let entries = blobs::parse_ls_tree(&out.stdout)?;
             let mut blobs = blobs::Blobs::start(&top)?;
+            let (mut links, mut followed) = (None, 0);
+            let target = |path: &str, only_src: bool| {
+                let (tree, git) = match &mut links {
+                    Some(links) => links,
+                    none => none.insert((tree_of(head)?, blobs::Blobs::links(&top)?)),
+                };
+                let Some(folder) = git.target(tree, path)? else { return Ok(None) };
+                followed += 1;
+                ensure!(followed <= MAX_LINKS, "more than {MAX_LINKS} links to folders");
+                let only = if only_src { &["src"][..] } else { &[] };
+                let out = git_in(&top, &[&["ls-tree", "-r", "-z", "--full-tree", "--end-of-options", &folder, "--"][..], only].concat())?;
+                ensure!(out.status.success(), "git ls-tree: {}", String::from_utf8_lossy(&out.stderr).trim());
+                blobs::parse_ls_tree(&out.stdout).map(Some)
+            };
             // A file that isn't UTF-8 holds no harness, as in the checkout.
-            kani::harness_crates_in_tree(&entries, |oid| Ok(blobs.read(oid, None)?.and_then(|bytes| String::from_utf8(bytes).ok())))
+            kani::harness_crates_in_tree(entries, target, |oid| Ok(blobs.read(oid, None)?.and_then(|bytes| String::from_utf8(bytes).ok())))
         }
         _ => kani::harness_crates(&top),
     }
+}
+
+/// The id of the tree of `rev`.
+fn tree_of(rev: &str) -> anyhow::Result<String> {
+    let out = git(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{tree}}")])?;
+    ensure!(out.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Whether `rev` has the tree of the checkout's commit.
@@ -2226,7 +2269,8 @@ fn at_head(bases: &[String], head: &str) -> anyhow::Result<AtHead> {
 }
 
 /// Reads a changed file as it is at `head`, from git's object store, for a check's `contains` substrings: at most 1 MiB,
-/// a larger, unreadable or non-UTF-8 file is `None`, and so is a link, a submodule, and all of them when git can't say.
+/// a larger, unreadable or non-UTF-8 file is `None`, and so is a link, a submodule, a Git LFS pointer, and all of them when
+/// git can't say.
 /// A file deleted at `head` is `Some("")`. Its object is found from the diff, so a name that isn't UTF-8 is read too.
 fn commit_reader<'a>(bases: &'a [String], head: &'a str) -> impl Fn(&str) -> Option<String> + 'a {
     // Asked for once, on the first file read; `None` inside once git has failed.
@@ -2246,12 +2290,17 @@ fn commit_reader<'a>(bases: &'a [String], head: &'a str) -> impl Fn(&str) -> Opt
             *state = Some(None);
             return None;
         };
-        String::from_utf8(bytes?).ok()
+        text_of(bytes?)
     }
 }
 
+/// A changed file's text, for `contains`: `None` when it isn't UTF-8, or is a Git LFS pointer to text that isn't here.
+fn text_of(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok().filter(|text| !blobs::is_lfs_pointer(text))
+}
+
 /// Reads a changed file under `root`, for a check's `contains` substrings: at most 1 MiB, a larger or
-/// unreadable file is `None`, a deleted (or never-there) one is `Some("")`, and without a work tree
+/// unreadable file or a Git LFS pointer is `None`, a deleted (or never-there) one is `Some("")`, and without a work tree
 /// everything is `None`. A file a sparse checkout leaves out is absent but not deleted, so it is `None`.
 fn file_reader(root: Option<PathBuf>) -> impl Fn(&str) -> Option<String> {
     // What git tracks, asked for once, on the first file that isn't on disk; `None` inside once git has failed.
@@ -2274,7 +2323,7 @@ fn file_reader(root: Option<PathBuf>) -> impl Fn(&str) -> Option<String> {
                 if Read::by_ref(&mut file).take(1_048_577).read_to_end(&mut bytes).is_err() || bytes.len() > 1_048_576 {
                     return None;
                 }
-                String::from_utf8(bytes).ok()
+                text_of(bytes)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut index = index.borrow_mut();

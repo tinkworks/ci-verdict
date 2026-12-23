@@ -347,7 +347,7 @@ impl Config {
     }
 
     /// [`Config::plan`], with the contents of the changed files: `read` gives a changed path's text, or
-    /// `None` when it is unknown, unreadable or too large to give. A `contains` check then runs when a
+    /// `None` when it is unknown, unreadable, too large to give or only a Git LFS pointer. A `contains` check then runs when a
     /// changed file's text holds one of its substrings, and also when any changed file's text is unknown --
     /// unknown never proves absence. A file read as `Some("")`, such as a deleted one, holds nothing.
     ///
