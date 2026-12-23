@@ -107,7 +107,7 @@ A harness that a macro from another crate makes can't be seen. Put a comment wit
 calls it: a comment counts, too. So does a `.rs` file that is a Git LFS pointer, as its text isn't known. A crate's folder, or its
 `src/`, can be a link. Its files then change under the name they have where the link leads, so if it has harnesses, they run for
 every change, but in `plan` not for an edit that is only to other jobs of the workflow. In the tree of `--head`, a submodule there, or a link to one, out of the repository or to nothing, is exit 2, and so
-are more than 100 links to folders. A link further down in `src/` isn't followed: mark such a crate with a comment, too.
+are more than 100 links to folders. A link further down in `src/` isn't followed: mark such a crate with a comment, too, and add the files that the link leads to to the check's `paths`.
 
 `kani` prints the same list on its own, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`:
 
