@@ -2046,6 +2046,114 @@ fn workflows_a_matrix_or_a_reusable_workflow_called_ci_does_not_post_ci() {
     }
 }
 
+/// #118: two required checks that stand alone were told to need each other, which would make a cycle.
+#[test]
+fn workflows_does_not_ask_two_required_checks_to_need_each_other() {
+    let text = "on: [pull_request, merge_group]\njobs:\n  fmt:\n    runs-on: x\n  clippy:\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_alone", &[("ci.yml", text)]);
+    let at = |args: &[&str]| ci_verdict_err(&dir, &[&["workflows", "--dir", dir.to_str().expect("path")], args].concat());
+    assert_eq!(at(&["--required", "fmt", "--required", "clippy"]), (Some(0), String::new(), String::new()));
+    let (code, _, err) = at(&["--required", "fmt"]);
+    assert!(code == Some(1) && err.contains("job fmt posts the required check fmt but doesn't need clippy"), "{err}");
+}
+
+/// #118: a job counts as turning its check red only if no job of any workflow posts, or may post, that check too.
+#[test]
+fn workflows_names_a_job_whose_check_another_workflow_posts_too() {
+    let a = "on: [pull_request, merge_group]\njobs:\n  fmt:\n    runs-on: x\n  ci:\n    runs-on: x\n";
+    let other = |job: &str| format!("on: [pull_request, merge_group]\njobs:\n{job}");
+    let run = |a: &str, b: &str| {
+        let dir = workflows_dir("workflows_shared", &[("a.yml", a), ("b.yml", b)]);
+        ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "ci", "--required", "fmt"])
+    };
+    let line = "a.yml: job ci posts the required check ci but doesn't need fmt";
+    let (code, _, err) = run(a, &other("  fmt:\n    runs-on: x\n"));
+    assert!(code == Some(1) && err.contains(line), "{err}");
+    assert_eq!(run(a, &other("  lint:\n    runs-on: x\n")).0, Some(0));
+    // Nor does it see for another job that it needs.
+    let needing = "on: [pull_request, merge_group]\njobs:\n  test:\n    runs-on: x\n  fmt:\n    if: always()\n    needs: test\n    runs-on: x\n  ci:\n    runs-on: x\n";
+    assert_eq!(run(needing, &other("  lint:\n    runs-on: x\n")).0, Some(0));
+    let (code, _, err) = run(needing, &other("  fmt:\n    runs-on: x\n"));
+    assert!(code == Some(1) && err.contains("job ci posts the required check ci but doesn't need test"), "{err}");
+    // One that may post it, in another workflow or in this one: can't tell.
+    let maybe = |name: &str| format!("  x:\n    name: {name}\n    strategy:\n      matrix: ${{{{ fromJSON(vars.M) }}}}\n    runs-on: x\n");
+    let same = format!(
+        "{}  ci:\n    if: always()\n    needs: x\n    runs-on: x\n",
+        a.replace("  ci:\n    runs-on: x\n", &maybe("${{ matrix.n }}"))
+    );
+    for (a, b) in [(a, other(&maybe("${{ matrix.n }}"))), (same.as_str(), other("  lint:\n    runs-on: x\n"))] {
+        let (code, _, err) = run(a, &b);
+        assert!(code == Some(2) && err.contains("a.yml: can't tell whether a failure of job fmt turns a required check red"), "{err}");
+    }
+    // A name that can't be `fmt` leaves nothing open.
+    assert_eq!(run(a, &other(&maybe("test ${{ matrix.n }}"))).0, Some(0));
+}
+
+/// Another job may post a required check when an expression in its name is empty, when it calls a workflow for each job of
+/// a matrix, when it is skipped, or when its name differs only in case or outer spaces: can't tell, never a pass.
+#[test]
+fn workflows_cannot_tell_when_another_job_may_post_a_required_check() {
+    let run = |check: &str, other: &str| {
+        let head = "on: [pull_request, merge_group]\njobs:\n";
+        let a = format!("{head}  own:\n    name: {check}\n    runs-on: x\n  ci:\n    runs-on: x\n");
+        let dir = workflows_dir("workflows_may_post", &[("a.yml", &a), ("b.yml", &format!("{head}{other}"))]);
+        ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "ci", "--required", check])
+    };
+    let named = |name: &str| {
+        format!("  x:\n    name: {name}\n    strategy:\n      matrix:\n        n: ['', nightly]\n        v: [1, 2]\n    runs-on: x\n")
+    };
+    let called = "  build:\n    strategy:\n      matrix:\n        v: [1, 2]\n    uses: ./.github/workflows/w.yml\n";
+    let skipped = "  fmt:\n    if: github.actor == 'x'\n    strategy:\n      matrix:\n        v: [1, 2]\n    runs-on: x\n";
+    for (check, other) in [
+        ("fmt", named("fmt ${{ matrix.n }}")),
+        ("fmt", named("${{ matrix.n }} fmt")),
+        ("build (1) / fmt", called.to_owned()),
+        ("build (1) / inner (2) / fmt", called.to_owned()),
+        ("fmt", skipped.to_owned()),
+        ("fmt", "  Fmt:\n    runs-on: x\n".to_owned()),
+        ("fmt", "  x:\n    name: 'fmt '\n    runs-on: x\n".to_owned()),
+    ] {
+        let (code, out, err) = run(check, &other);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{check}\n{other}{err}");
+        assert!(err.contains("a.yml: can't tell whether a failure of job own turns a required check red"), "{check}\n{other}{err}");
+    }
+    // A name that differs otherwise is a clean pass.
+    for (check, other) in [
+        ("fmt", "  lint:\n    runs-on: x\n".to_owned()),
+        ("fmt", named("test ${{ matrix.n }}")),
+        ("fmt", called.to_owned()),
+        ("test (1) / fmt", called.to_owned()),
+    ] {
+        assert_eq!(run(check, &other), (Some(0), String::new(), String::new()), "{check}\n{other}");
+    }
+}
+
+/// #123: the check GitHub posts for a skipped matrix job has spaces in its expression, also where the file has none.
+#[test]
+fn workflows_knows_a_skipped_matrix_job_by_the_name_github_posts() {
+    let text = "on: [pull_request, merge_group]\njobs:\n  test:\n    name: t (${{matrix.shard}})\n    if: github.event_name == 'pull_request'\n    strategy:\n      matrix:\n        shard: [1, 2]\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_skipped_name", &[("ci.yml", text)]);
+    let args = ["workflows", "--dir", dir.to_str().expect("path"), "--required", "t (${{ matrix.shard }})"];
+    let (code, _, err) = ci_verdict_err(&dir, &args);
+    assert!(code == Some(1) && err.contains("can skip it, and a skipped check counts as passing"), "{err}");
+}
+
+/// #119: a required check that only GitHub knows the poster of gets one answer, that this can't be told.
+#[test]
+fn workflows_gives_one_answer_for_a_job_whose_checks_are_not_known() {
+    let text = "on: [pull_request, merge_group]\njobs:\n  build:\n    name: Build\n    strategy:\n      matrix: ${{ fromJSON(vars.MATRIX) }}\n    runs-on: x\n  fmt:\n    runs-on: x\n";
+    let dir = workflows_dir("workflows_one_answer", &[("w.yml", text)]);
+    let args = ["workflows", "--dir", dir.to_str().expect("path"), "--required", "Build"];
+    let (code, out, err) = ci_verdict_err(&dir, &args);
+    assert_eq!((code, out.as_str(), err.lines().count()), (Some(2), "", 1), "{err}");
+    assert!(err.contains("can't tell whether a job of these workflows posts the required check Build"), "{err}");
+    // Where another workflow surely posts it, what is wrong if this job does too is still exit 2.
+    std::fs::write(dir.join("a.yml"), "on: [pull_request, merge_group]\njobs:\n  Build:\n    runs-on: x\n").expect("write");
+    let (code, out, err) = ci_verdict_err(&dir, &args);
+    assert_eq!((code, out.as_str(), err.lines().count()), (Some(2), "", 1), "{err}");
+    assert!(err.contains("w.yml: can't tell whether job build posts the required check Build"), "{err}");
+}
+
 #[test]
 fn workflows_help_gives_the_exit_codes() {
     let (code, out, _) = ci_verdict_err(Path::new(env!("CARGO_TARGET_TMPDIR")), &["workflows", "--help"]);

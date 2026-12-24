@@ -107,10 +107,11 @@ Which checks these repositories require isn't public in their files, so each lik
   `exclude`, and fd and bat list mappings in their matrix. Since [#102](https://github.com/tinkworks/ci-verdict/issues/102) these jobs
   are named: see [below](#names-against-the-checks-github-posted).
 
-Two defects came up, each shown here on a small workflow.
+Two defects came up, each shown here on a small workflow. Both are fixed since
+([#118](https://github.com/tinkworks/ci-verdict/issues/118), [#119](https://github.com/tinkworks/ci-verdict/issues/119)).
 
 **Checks that are each required are told to need each other.** A failure of either job turns its own required check red, but
-`--required fmt --required clippy` says that `fmt` doesn't need `clippy` and that `clippy` doesn't need `fmt`, exit 1:
+`--required fmt --required clippy` said that `fmt` doesn't need `clippy` and that `clippy` doesn't need `fmt`, exit 1. Now it is exit 0:
 
 ```yaml
 on: pull_request
@@ -123,12 +124,12 @@ jobs:
     steps: [{ run: "true" }]
 ```
 
-fd, rustls and typst have several jobs that stand alone like this, and get a line for each pair.
+fd, rustls and typst have several jobs that stand alone like this, and got a line for each pair.
 
 **A matrix that can't be expanded can give two answers.** `--required Build` said both that `build` posts the required check, but
 doesn't need `fmt`, and that it can't tell whether any job posts it, exit 2. This matrix is expanded since #102: `Build` is
 the check of none of its jobs, exit 2, and `Build (ubuntu-latest)` is posted. One that still can't be, such as
-`matrix: ${{ fromJSON(…) }}`, gives both answers:
+`matrix: ${{ fromJSON(…) }}`, gave both answers, and since #119 gives only "can't tell":
 
 ```yaml
 on: pull_request
@@ -147,7 +148,7 @@ jobs:
     steps: [{ run: "true" }]
 ```
 
-The first line needs something to complain about, here the second job. Without `fmt`, only "can't tell" is left.
+The first line needed something to complain about, here the second job.
 
 ### Names against the checks GitHub posted
 
@@ -168,8 +169,8 @@ The two are rustls' jobs on `windows-latest` and `macos-latest`, which its workf
 
 - `plan` fits all five shapes, with no change to the tool, and stayed under a second.
 - `gate` could take the place of bat's `all-jobs`. It gave the same answer on each of the 179 runs compared.
-- `workflows` fits a repository with one gate job. For one that requires many separate checks, it says too much until the first defect
-  above is fixed.
+- `workflows` fits a repository with one gate job. For one that requires many separate checks, it said too much until the first defect
+  above was fixed.
 
 ## The configurations
 
