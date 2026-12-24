@@ -22,6 +22,8 @@ Decides which CI checks a change needs, and whether they all passed.
   text. A suspect is not a culprit: where the log or the history doesn't settle it, it says "can't tell". No git; `src/main.rs`
   asks git.
 - `src/prs.rs`: what a job did on the pull request behind a merge.
+- `src/culprit.rs`: which green run starts `explain`'s range of merges, which merge fails first, and which is inferred when
+  nothing can be rerun, compared with a model on every input up to a size. No git; `src/main.rs` answers what it asks.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
   in. The token goes through the environment, never an argument. It also makes the writes `explain-issue` is run for
   (label, issue create/edit/comment/close), through `gh` only.
