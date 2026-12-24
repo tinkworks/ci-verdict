@@ -99,7 +99,7 @@ crates in the checkout, or in the tree of `--head` when that isn't the checkout'
 `apps/` with a line under its `src/` that holds `cfg(` or `cfg_attr(` and later the word `kani` (`#[cfg(kani)]`,
 `#[cfg_attr(kani, kani::proof)]` and their nested forms), the attribute `kani::proof` or
 `kani::proof_for_contract` under any condition, or an import such as `use kani::{any, proof};` or
-`use kani as k;`, also as one of a group over several lines — and runs the check for every one of them when a `paths` file changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
+`use kani as k;`, also as one of a group over several lines — and runs the check for every one of them when a `paths` file changed, and only for its own crate when a file under that crate's `src/` changed, or the crate's folder or its `src` is a submodule that moved: git names only the submodule, not the files in it. With no harness crates it is
 `false`, unless everything runs. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
 covers no path beyond its `paths`, as `contains` does not.
 

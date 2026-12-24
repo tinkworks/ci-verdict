@@ -3951,6 +3951,38 @@ fn a_crate_that_is_a_link_is_followed() {
     assert!(err.contains("more than 100 links to folders"), "{err}");
 }
 
+/// #120: git names a submodule that moved by its folder, so no changed path was under a crate's `src/`.
+#[test]
+fn a_harness_crate_that_is_a_submodule_runs_when_it_moves() {
+    let config =
+        "nothing = ['docs/**']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n[check.rust]\npaths = ['crates/**', 'apps/**']\n";
+    let root = repo_of("kani_submodule", &[("ci-verdict.toml", config), ("docs/a.md", "a\n")]);
+    // A crate that is a submodule, and one whose `src/` is.
+    let places = [("m", "crates/m", "src/lib.rs"), ("n", "apps/n/src", "lib.rs")];
+    for (_, place, file) in places {
+        let module = root.join(place);
+        std::fs::create_dir_all(&module).expect("mkdir");
+        git(&module, &["init", "-q"]);
+        commit(&module, &[(file, Some("#[cfg(kani)] mod p {}\n"))]);
+    }
+    commit(&root, &[("docs/a.md", Some("b\n"))]);
+    let judge = |want: &str| {
+        let (code, out, err) = kani_run(&root, &["kani", "--event", "push", "--base", "HEAD^"]);
+        assert_eq!((code, out), (Some(0), format!("kani={want}\n")), "{err}");
+        let (code, out, err) = ci_verdict_err(&root, &["plan", "--check", "kani", "--base", "HEAD^"]);
+        assert_eq!((code, out), (Some(0), format!("kani={}\n", !want.is_empty())), "{err}");
+    };
+    for (name, place, file) in places {
+        commit(&root.join(place), &[(file, Some("#[cfg(kani)] mod q {}\n"))]);
+        commit(&root, &[]);
+        assert_eq!(git_line(&root, &["diff", "--name-only", "HEAD^", "HEAD"]), place);
+        judge(name);
+    }
+    // Another change still needs neither.
+    commit(&root, &[("docs/a.md", Some("c\n"))]);
+    judge("");
+}
+
 /// #90: a crate's `src/` that is a link, or that a link to the crate leads to through another one, is listed in the commit too.
 #[cfg(unix)]
 #[test]
