@@ -69,9 +69,8 @@ cargo fmt --check && cargo lint && cargo t
 CI also runs `cargo deny`, `lock-rules`, `repo-rules` (its rules are in `repo-rules.toml`), `cargo shear`, actionlint,
 zizmor, shellcheck and typos. `ci` is the one check to require.
 
-`ci-verdict workflows` runs in CI's `policy` job with the pinned release, so a workflow that could lose its required
-check fails CI. 0.4.3 always asks for a `merge_group` trigger, which `ci.yml` has; a later release asks only with
-`--merge-queue`, which 0.4.3 doesn't know. Once `binary.json` pins that release, add the option in `policy`.
+`ci-verdict workflows --merge-queue` runs in CI's `policy` job with the pinned release, so a workflow that could lose its
+required check fails CI, and so does one that no longer runs on `merge_group`.
 
 ## Releasing
 
