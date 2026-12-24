@@ -151,7 +151,7 @@ jobs:
             repo-rules
       # Dogfood the tool's own check that a required check always reports, using the pinned release.
       - uses: ./
-      - run: ci-verdict workflows
+      - run: ci-verdict workflows --merge-queue
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,shellcheck@0.11.0,typos@1.53.0,zizmor@1.33.1
