@@ -55,7 +55,9 @@ the last attempt of a rerun job, and commits that a forced push took away are mi
 | bat | 89 | 194 | 191 | 3 |
 | rustls | 20 | 25 | 24 | 1 |
 | gitoxide | 132 | 13 | 13 | 0 |
-| typst | 3 | 10 | 10 | 0 |
+| typst | 3 | 9 | 9 | 0 |
+
+A cancelled check isn't counted as red. Of rustls' 25, 15 are Codecov's statuses, which count here as part of `build`.
 
 **None of the 7 skipped ones was a mistake in the change**, as far as can still be told:
 
@@ -75,16 +77,18 @@ Red checks that the configurations leave out: gitoxide's `Consumer / …` jobs (
 
 ## `gate`
 
-bat and typst have a job of their own that turns the others into one check. The results of the jobs that it needs, as GitHub
-shows them, went to `ci-verdict gate --needs - --event pull_request`:
+bat and typst have a job of their own that turns the others into one check. Compared were the `pull_request` runs of its
+workflow on the last commit of each of the 100 pull requests, and on each of their commits that GitHub shows as failed: 177
+commits in bat and 103 in typst. Of each run, the results of the jobs that its gate job needs (as of the run's last attempt, and one
+result for a whole matrix) went to `ci-verdict gate --needs - --event pull_request`:
 
-| Repository | Both green | Both red | They disagree | Left out |
+| Repository | Runs | Both green | Both red | They disagree |
 | --- | --- | --- | --- | --- |
-| bat (`all-jobs`) | 130 | 45 | 0 | 2 |
-| typst (`Tests`) | 78 | 1 | 0 | 24 |
+| bat (`all-jobs`) | 179 | 133 | 46 | 0 |
+| typst (`Tests`) | 104 | 103 | 1 | 0 |
 
-Left out are commits where GitHub shows not exactly one gate job, or no result for a job that it needs. typst's own job looks only for
-`failure`, so by its text a cancelled test job would leave it green, where `gate` is red. No commit here had that.
+A commit can have more than one run. typst's workflow also runs on `push`, and those 28 runs aren't counted. typst's own job looks
+only for `failure`, so by its text a cancelled test job would leave it green, where `gate` is red. No run here had that.
 
 ## `workflows`
 
@@ -95,23 +99,57 @@ Which checks these repositories require isn't public in their files, so each lik
 - **bat, `all-jobs`:** the only problem named is that it doesn't need the release job `winget`, which is meant for `--outside`.
 - **bat, `Check for changelog entry`:** right. Its `if:` skips it for Dependabot, as the workflow intends.
 - **gitoxide, `gix-reqwest tests pass`:** right. The workflow has a `paths:` filter, so on other changes the check never comes.
-- **gitoxide, `Tests pass`:** exit 2. It needs a job whose matrix, and `continue-on-error`, an earlier job computes.
-- **rustls, `Generate pre-release documentation` with `--merge-queue`:** right. That workflow doesn't run on `merge_group`.
+- **gitoxide, `Tests pass`:** exit 2. It needs a job whose matrix, and `continue-on-error`, an earlier job computes. It also says that
+  the job doesn't need `downstream`, whose jobs may fail and which is meant for `--outside`.
+- **rustls, `Generate pre-release documentation` with `--merge-queue`:** right. That workflow doesn't run on `merge_group`. It
+  also says that the job doesn't need `deploy`.
 - **rustls, `Build+test (stable, ubuntu-latest)`, and any build target of fd or bat:** exit 2, can't tell. rustls has an expression in an
   `exclude`, and fd and bat list mappings in their matrix, which [#102](https://github.com/tinkworks/ci-verdict/issues/102) is about.
 
-Two defects came up, each with a small workflow that shows it:
+Two defects came up, each shown here on a small workflow.
 
-- **Checks that are each required are told to need each other.** With two independent jobs, `--required fmt --required clippy` says
-  that `fmt` doesn't need `clippy` and that `clippy` doesn't need `fmt`, exit 1. A failure of either turns its own required check red. fd,
-  rustls and typst have several jobs that stand alone like this, and get a line for each pair.
-- **A matrix that can't be expanded gives two answers.** For a job `name: Build` with an expression in its matrix,
-  `--required Build` says both that the job posts the check and that it can't tell whether any job does.
+**Checks that are each required are told to need each other.** A failure of either job turns its own required check red, but
+`--required fmt --required clippy` says that `fmt` doesn't need `clippy` and that `clippy` doesn't need `fmt`, exit 1:
+
+```yaml
+on: pull_request
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps: [{ run: "true" }]
+  clippy:
+    runs-on: ubuntu-latest
+    steps: [{ run: "true" }]
+```
+
+fd, rustls and typst have several jobs that stand alone like this, and get a line for each pair.
+
+**A matrix that can't be expanded can give two answers.** `--required Build` says both that `build` posts the required check, but
+doesn't need `fmt`, and that it can't tell whether any job posts it, exit 2:
+
+```yaml
+on: pull_request
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        exclude:
+          - os: ${{ github.event_name == 'merge_group' && 'macos-latest' }}
+    steps: [{ run: "true" }]
+  fmt:
+    runs-on: ubuntu-latest
+    steps: [{ run: "true" }]
+```
+
+The first line needs something to complain about, here the second job. Without `fmt`, only "can't tell" is left.
 
 ## What it says about the tool
 
 - `plan` fits all five shapes, with no change to the tool, and stayed under a second.
-- `gate` could take the place of bat's `all-jobs`. Of the 175 commits compared, it gave the same answer on each.
+- `gate` could take the place of bat's `all-jobs`. It gave the same answer on each of the 179 runs compared.
 - `workflows` fits a repository with one gate job. For one that requires many separate checks, it says too much until the first defect
   above is fixed.
 
