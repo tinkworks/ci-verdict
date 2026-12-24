@@ -123,6 +123,10 @@ fn anything_missing_unreadable_or_for_another_commit_is_red() {
         (needs("success", &good).replace("attest", "other"), "is not in `needs`"),
         (r#"{"rust":{"result":"skipped"},"deny":{"result":"success"},"attest":{"result":"success"}}"#.to_owned(), "gave no evidence"),
         (needs("success", &good).replace(r#""evidence":"#, r#""evidence":1,"was":"#), "can't be read"),
+        (needs("success", &good.replace("{\"commit", "{\"by\":\"a\",\"commit")), "unknown field by"),
+        // A number that JSON allows and Rust can't hold is still a wrong type here.
+        (needs("success", &good.replace(r#""signer alice""#, "1e999")), "can't be read"),
+        (needs("success", &good).replace(r#""outputs":{"#, r#""outputs":{"evidence":"","#), "evidence is given twice"),
         // `deny` has no `satisfied_by`.
         (
             needs("success", &good).replace(r#""deny":{"result":"success"}"#, r#""deny":{"result":"skipped"}"#),
@@ -148,6 +152,49 @@ fn anything_missing_unreadable_or_for_another_commit_is_red() {
         let (code, summary) = pr.result("pull_request", &plan, &needs("success", &good));
         assert!(code == Some(1) && summary.contains("commit isn't known"), "{event}: {summary}");
     }
+}
+
+/// serde takes the last of a repeated key: two commits would be the second, and an empty "by whom" hidden by a later one.
+#[test]
+fn evidence_that_repeats_a_key_is_red() {
+    let pr = Pr::new("repeated", &[]);
+    let plan = pr.plan("pull_request", &["--base", "HEAD^1"]);
+    let (head, other) = (&pr.head, "0".repeat(40));
+    for (evidence, key) in [
+        (format!(r#"{{"commit":"{other}","commit":"{head}","checks":{{"rust":"a"}}}}"#), "commit"),
+        (format!(r#"{{"commit":"{head}","commit":"{other}","checks":{{"rust":"a"}}}}"#), "commit"),
+        (format!(r#"{{"commit":"{head}","commit":"{head}","checks":{{"rust":"a"}}}}"#), "commit"),
+        // The same key, written in another way.
+        (format!(r#"{{"\u0063ommit":"{other}","commit":"{head}","checks":{{"rust":"a"}}}}"#), "commit"),
+        (format!(r#"{{"commit":"{head}","checks":{{}},"checks":{{"rust":"a"}}}}"#), "checks"),
+        (format!(r#"{{"commit":"{head}","checks":{{"rust":"","rust":"a"}}}}"#), "rust"),
+        (format!(r#"{{"commit":"{head}","checks":{{"rust":"a","deny":"a","deny":"b"}}}}"#), "deny"),
+        (format!(r#"{{"commit":"{head}","checks":{{"rust":"a"}},"x":1,"x":2}}"#), "x"),
+    ] {
+        let (code, summary) = pr.result("pull_request", &plan, &needs("success", &evidence));
+        assert!(code == Some(1) && summary.contains(&format!("{key} is given twice")), "{evidence}: {summary}");
+    }
+}
+
+/// Half of a character is no text, so it can't be decoded, but another job's output decides nothing.
+#[test]
+fn an_odd_output_of_another_job_changes_nothing() {
+    let pr = Pr::new("odd", &[]);
+    let plan = pr.plan("pull_request", &["--base", "HEAD^1"]);
+    let odd = r#"{"odd":{"result":"success","outputs":{"evidence":"\ud800","n":1e999}},"#;
+    let with = |needs: &str| needs.replacen('{', odd, 1);
+    let good = needs("success", &pr.evidence());
+    let (code, summary) = pr.result("pull_request", &plan, &with(&good));
+    assert_eq!(code, Some(0), "{summary}");
+    // Also in another output of the job that gives the evidence.
+    let (code, summary) = pr.result("pull_request", &plan, &good.replace(r#""outputs":{"#, r#""outputs":{"x":"\ud800","#));
+    assert_eq!(code, Some(0), "{summary}");
+    let ran = with(&good.replace("skipped", "success"));
+    let none = r#"{"checks":{"rust":{"run":true,"why":"x"}}}"#;
+    assert_eq!(pr.result("push", none, &ran).0, Some(0), "a plan that accepts no evidence");
+    // In the evidence itself it is red.
+    let (code, summary) = pr.result("pull_request", &plan, &good.replace("signer alice, tree", "\\ud800"));
+    assert!(code == Some(1) && summary.contains("can't be read"), "{summary}");
 }
 
 /// The plan accepts no evidence, and `result` is red.
@@ -189,4 +236,74 @@ fn a_config_that_may_have_changed_is_not_satisfied() {
     std::fs::remove_file(pr.root.join(".git/event.json")).expect("remove");
     let plan = pr.run("pull_request", &["plan", "--base", "HEAD^1"]).1;
     assert!(plan.contains(r#""rust":{"run":true"#) && !plan.contains("satisfied_by"), "{plan}");
+}
+
+/// Each compares commits where the config on disk is the one at `--base`, so that only one rule refuses.
+#[test]
+fn commits_that_are_not_the_pull_requests_are_not_satisfied() {
+    let pr = Pr::new("commits", &[("b.rs", "")]);
+    // An older commit of the branch.
+    refused(&pr, "pull_request", &["--base", &pr.base, "--head", "topic^"]);
+    let sha = |rev: &str| git(&pr.root, &["rev-parse", rev]);
+    let event = |base: &str, head: &str, before: &str| {
+        let event = format!(r#"{{"before":"{before}","pull_request":{{"base":{{"sha":"{base}"}},"head":{{"sha":"{head}"}}}}}}"#);
+        std::fs::write(pr.root.join(".git/event.json"), event).expect("write");
+    };
+    // The branch and its base make the same change to the config: the text is the same, but the pull request changes it.
+    let more = format!("{CONFIG}# more\n");
+    let write = |branch: &str, path: &str, text: &str| {
+        git(&pr.root, &["checkout", "-q", branch]);
+        std::fs::write(pr.root.join(path), text).expect("write");
+        git(&pr.root, &["add", "-A"]);
+        git(&pr.root, &["commit", "-qm", branch]);
+    };
+    write("main", "ci-verdict.toml", &more);
+    write("topic", "ci-verdict.toml", &more);
+    let zeros = "0".repeat(40);
+    event(&sha("main"), &sha("topic"), &zeros);
+    refused(&Pr { root: pr.root.clone(), base: sha("main"), head: sha("topic") }, "pull_request", &["--base", "main"]);
+
+    // Pushed over the commit that is the base, in a shallow clone: what that left undone can't be told.
+    git(&pr.root, &["checkout", "-qb", "side", &pr.base]);
+    write("side", "a.rs", "// side");
+    git(&pr.root, &["checkout", "-qb", "over", &pr.base]);
+    write("over", "a.rs", "// over");
+    std::fs::write(pr.root.join(".git/shallow"), format!("{}\n", pr.base)).expect("write");
+    let over = Pr { root: pr.root.clone(), base: sha("side"), head: sha("over") };
+    event(&over.base, &over.head, &zeros);
+    assert!(over.plan("pull_request", &["--base", "side"]).contains("satisfied_by"), "not pushed over");
+    event(&over.base, &over.head, &over.base);
+    refused(&over, "pull_request", &["--base", "side"]);
+}
+
+/// Such a job's result is `success` when it failed, so no option allows it where its evidence counts.
+#[test]
+fn workflows_reports_a_job_with_evidence_that_may_fail() {
+    let pr = Pr::new("workflows", &[]);
+    let run = |tolerance: &str, needs: &str, args: &[&str]| {
+        let text = format!(
+            "on: pull_request\njobs:\n  attest:\n    runs-on: x\n{tolerance}  ci:\n    if: always()\n    needs: {needs}\n    runs-on: x\n"
+        );
+        std::fs::create_dir_all(pr.root.join("w")).expect("mkdir");
+        std::fs::write(pr.root.join("w/ci.yml"), text).expect("write");
+        pr.run("push", &[&["workflows", "--dir", "w", "--outside", "ci.yml:attest"], args].concat())
+    };
+    let says = "job attest is in the config's satisfied_by and has continue-on-error:";
+    for value in ["true", "'true'", "${{ github.event_name == 'push' }}", "${{ matrix.x }}"] {
+        let (code, out) = run(&format!("    continue-on-error: {value}\n"), "attest", &[]);
+        assert!(code == Some(1) && out.contains(says), "{value}: {out}");
+    }
+    let tolerant = "    continue-on-error: true\n";
+    for (tolerance, needs, args, want) in [
+        ("", "attest", &[][..], 0),
+        ("    continue-on-error: false\n", "attest", &[], 0),
+        // Nothing reads its result (the 1 is for the `if:` without `needs:`), and without a config nothing accepts its evidence.
+        (tolerant, "[]", &[], 1),
+        (tolerant, "attest", &["--config", "none.toml"], 0),
+    ] {
+        let (code, out) = run(tolerance, needs, args);
+        assert!(code == Some(want) && !out.contains(says), "{tolerance} {needs}: {out}");
+    }
+    std::fs::write(pr.root.join("bad.toml"), "[check").expect("write");
+    assert_eq!(run("", "attest", &["--config", "bad.toml"]).0, Some(2));
 }

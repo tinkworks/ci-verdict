@@ -40,7 +40,7 @@ globset = { version = "0.4.22", default-features = false }
 # globset brings it. Its automaton can be walked by hand, with a limit.
 regex-automata = { version = "0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1", optional = true, features = ["raw_value"] }
 # `workflows` judges real YAML: the shell version it replaces could not judge indentation, anchors, or a `needs:` written as a list.
 saphyr = { version = "0.4", optional = true, default-features = false }
 # saphyr brings it. Its parser loads a matrix with each value as written, which GitHub's YAML reads

@@ -1333,6 +1333,40 @@ fn job_problems(
     Ok(found)
 }
 
+/// Each job of `vouching`, the jobs whose evidence can stand in for a check, that another job of the workflow needs and that has a
+/// `continue-on-error:` other than `false`. No `--outside` allows it, as `result` then can't tell that the job failed.
+pub(crate) fn vouching_problems(file: &str, text: &str, vouching: &BTreeSet<String>) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    if vouching.is_empty() {
+        return Ok(found);
+    }
+    let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
+    let Some(doc) = docs.first() else { return Ok(found) };
+    let Some(jobs) = field(&entries_of(file, doc, "the workflow")?, "jobs").filter(|jobs| !is_null(jobs)) else { return Ok(found) };
+    let (mut tolerating, mut needed) = (Vec::new(), BTreeSet::new());
+    for (id, job) in entries_of(file, jobs, "jobs")? {
+        let id = key_text(file, id, "a job id")?;
+        let fields = entries_of(file, job, &format!("job {id}"))?;
+        if let Some(needs) = field(&fields, "needs") {
+            needed.extend(name_list(file, needs, &format!("job {id}'s needs"), true)?);
+        }
+        if vouching.contains(&id)
+            && let Some(node) = field(&fields, "continue-on-error")
+        {
+            let shown = scalar_text(file, node, &format!("job {id}'s continue-on-error"))?.unwrap_or_else(|| "(empty)".to_owned());
+            if shown.trim() != "false" {
+                tolerating.push((id, shown));
+            }
+        }
+    }
+    for (id, shown) in tolerating.into_iter().filter(|(id, _)| needed.contains(id)) {
+        found.push(format!(
+            "{file}: job {id} is in the config's satisfied_by and has continue-on-error: {shown}: when it fails, its result can still be success, so its evidence would count. Take that out: --outside doesn't allow it"
+        ));
+    }
+    Ok(found)
+}
+
 /// The `continue-on-error:` of `job` as written, if it has one.
 fn continue_on_error(file: &str, job: &Job<'_>) -> anyhow::Result<Option<String>> {
     let Some(node) = field(&job.fields, "continue-on-error") else {
