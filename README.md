@@ -247,11 +247,20 @@ A job with a `strategy:` matrix posts one check for each job the matrix makes, a
 that is required. The command makes them as GitHub's runner does: every combination of the values of the
 matrix's lists, less each that an `exclude` entry matches (in part is enough); an `include` entry adds its other
 values to each combination whose lists' values it matches, and one that matches none is a job of its own.
-Strings compare without regard to case, and keys are read without it. Each job is named by the job's `name:` with
+Strings compare without regard to case, values of different types compare as numbers (`1` equals `'1'` and `true`), and keys are
+read without case. A list or a mapping in a list (`node: [{version: 20, env: x}]`) is compared value by value. Each job is named by the job's `name:` with
 each `${{ matrix.<key> }}` replaced by its value, or else by the job's `name:` or id followed by its values:
 `test (Linux, 1)`, where the values an `include` entry adds to a combination don't appear, a job of an `include`
-entry of its own shows all its values, and an empty string is left out. Numbers are named as GitHub prints them,
-so `0x10` is `16`. GitHub skips a job before it expands the job's matrix, and then posts one skipped check, by the
+entry of its own shows all its values, a list or a mapping shows each value in it, and an empty string or a null is left out. Such a
+name of more than 100 characters is cut to 97 and `...`. Numbers are named as GitHub prints them,
+so `0x10` is `16` and `3.10` is `3.1`. `${{ matrix.job.os }}` is the value of `os` in the mapping `job`.
+
+An expression in an `exclude` entry leaves open only the jobs it can match. `${{ <condition> && 'macos-latest' }}` is that text or
+a false value, so the job for `ubuntu-latest` is always made, and any other expression can be anything. In a list
+(`a: ["${{ fromJSON(vars.SKIP) }}", b]`) such an expression leaves the whole list open, as GitHub puts the items of one that is a list
+in its place, which moves those after it. A required check that only such an open job posts is exit 2.
+
+GitHub skips a job before it expands the job's matrix, and then posts one skipped check, by the
 job's `name:` as written (`${{ matrix.os }} / test`) or its id. So a matrix job that can be skipped, by its `if:`
 or by a failed need, is judged for that name too.
 
@@ -271,14 +280,15 @@ other jobs aren't looked at: many set up a cache, and a later step reads their o
 A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
 for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from
 outside these workflows (a GitHub App), which the command can't judge. Some jobs' check names aren't written in
-their workflow: a `name:` with `${{ }}`, other than `${{ matrix.<key> }}` in a job with a matrix; a `uses:` of a
+their workflow: a `name:` with `${{ }}`, other than `${{ matrix.<key> }}` or `${{ matrix.<key>.<key> }}` in a job with a matrix; a `uses:` of a
 reusable workflow, whose checks are named `<caller> / <called job>`; and a matrix the command can't expand
-exactly. That is one with an expression anywhere in it (`${{ fromJSON(…) }}`), or a `strategy:` not written as a
-mapping; a value that is null, a list or a mapping, or a number GitHub may print another way (`3.10`, which it
-prints `3.1`, or `-0`); a key that isn't a name in ASCII; a tag or a merge key; a comparison of values of different types, or of text outside ASCII
-that differs; what GitHub refuses (an empty list or entry, an `exclude` key that isn't a list, a key twice); a
-`${{ matrix.<key> }}` that one of its jobs doesn't have; a name that comes out empty or with spaces around it, or
-longer than 100 characters, which GitHub cuts; or
+exactly. That is one with an expression in it (`${{ fromJSON(…) }}`) anywhere but in a value of an `exclude` entry, or where that may
+leave out every job; a `strategy:` not written as a
+mapping; a number of more than 15 digits, one GitHub prints with an exponent (`1e15`), `-0` or `.inf`; a value nested more than 8 deep;
+a key that isn't a name in ASCII; a tag or a merge key; a comparison of texts that differ only in the case of letters outside ASCII
+(`é` and `É`), of a number with a text of more than 15 digits, or of a list with a mapping; what GitHub refuses (an empty list or entry, an `exclude` key that isn't a list, a key twice); a
+`${{ matrix.<key> }}` that one of its jobs doesn't have, or that is null, a list or a mapping there; a `name:` with an expression that
+comes out empty, with spaces around it, or longer than 100 characters; or
 more than 256 jobs, GitHub's limit, more than 256 `include` or `exclude` entries, or more than 262,144 steps to
 expand it, so a crafted workflow costs little. Such a job never counts as posting a check. Where there is one,
 the line says it can't tell whether a job posts the check, and names those jobs. Exit 2 outweighs 1, and every

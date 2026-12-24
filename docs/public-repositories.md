@@ -103,8 +103,9 @@ Which checks these repositories require isn't public in their files, so each lik
   the job doesn't need `downstream`, whose jobs may fail and which is meant for `--outside`.
 - **rustls, `Generate pre-release documentation` with `--merge-queue`:** right. That workflow doesn't run on `merge_group`. It
   also says that the job doesn't need `deploy`.
-- **rustls, `Build+test (stable, ubuntu-latest)`, and any build target of fd or bat:** exit 2, can't tell. rustls has an expression in an
-  `exclude`, and fd and bat list mappings in their matrix, which [#102](https://github.com/tinkworks/ci-verdict/issues/102) is about.
+- **rustls, `Build+test (stable, ubuntu-latest)`, and any build target of fd or bat:** was exit 2, can't tell. rustls has an expression in an
+  `exclude`, and fd and bat list mappings in their matrix. Since [#102](https://github.com/tinkworks/ci-verdict/issues/102) these jobs
+  are named: see [below](#names-against-the-checks-github-posted).
 
 Two defects came up, each shown here on a small workflow.
 
@@ -124,8 +125,10 @@ jobs:
 
 fd, rustls and typst have several jobs that stand alone like this, and get a line for each pair.
 
-**A matrix that can't be expanded can give two answers.** `--required Build` says both that `build` posts the required check, but
-doesn't need `fmt`, and that it can't tell whether any job posts it, exit 2:
+**A matrix that can't be expanded can give two answers.** `--required Build` said both that `build` posts the required check, but
+doesn't need `fmt`, and that it can't tell whether any job posts it, exit 2. This matrix is expanded since #102: `Build` is
+the check of none of its jobs, exit 2, and `Build (ubuntu-latest)` is posted. One that still can't be, such as
+`matrix: ${{ fromJSON(…) }}`, gives both answers:
 
 ```yaml
 on: pull_request
@@ -145,6 +148,21 @@ jobs:
 ```
 
 The first line needs something to complain about, here the second job. Without `fmt`, only "can't tell" is left.
+
+### Names against the checks GitHub posted
+
+On 2026-12-23 each check that these matrices posted on the newest commit of the default branch
+(`gh api repos/<repository>/commits/<commit>/check-runs --paginate`) was given to
+`ci-verdict workflows --dir <the workflow at that commit> --required <the check>`:
+
+| Repository | Commit | Checks of the matrix | Posted, by the command | Can't tell |
+| --- | --- | --- | --- | --- |
+| fd | `d5e53849ce96` | 15 | 15 | 0 |
+| bat | `61398f0338a7` | 13 | 13 | 0 |
+| rustls (`Build+test`) | `e3b09eeb8ad9` | 8 | 6 | 2 |
+
+The two are rustls' jobs on `windows-latest` and `macos-latest`, which its workflow leaves out in a merge queue. Before the change all
+36 were "can't tell".
 
 ## What it says about the tool
 

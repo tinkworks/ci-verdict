@@ -9,6 +9,7 @@
 //! scalar that didn't parse under its tag -- is refused here wherever a judged field holds one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use anyhow::bail;
 use saphyr::{LoadableYamlNode, Scalar, ScalarStyle, Yaml, YamlLoader};
@@ -119,10 +120,16 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     for job in &mut jobs {
         let matrix = matrix_of(file, job, written.as_ref());
         if let (Ok(Some(matrix)), Some(key)) = (&matrix, tolerance_key(job)) {
-            job.worst = matrix.combos.iter().map(|combo| tolerated_for(key, matrix, combo)).max();
+            job.worst = (0..matrix.combos.len()).map(|i| tolerated_by_job(key, matrix, i)).max();
         }
         match checks_of(job, matrix) {
-            Ok((checks, tolerated)) => (job.checks, job.tolerated) = (Some(checks), tolerated),
+            Ok(posts) => {
+                let open = posts.maybe.iter().filter(|name| required.contains(name));
+                unknown.extend(
+                    open.map(|name| format!("{file} job {} (an exclude entry with an expression may leave out its job {name})", job.id)),
+                );
+                (job.checks, job.tolerated) = (Some(posts.checks), posts.tolerated);
+            }
             Err(why) => {
                 unknown.push(format!("{file} job {} ({why})", job.id));
                 job.checks = None;
@@ -183,8 +190,15 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
     Ok(Judged { problems: found, posted, unknown, unsure, no_merge_group, lenient_steps })
 }
 
-/// The checks a job posts, and what a `continue-on-error:` from its matrix is for each.
-type Posts = (Vec<String>, Option<BTreeMap<String, Tolerated>>);
+/// The checks a job posts.
+#[derive(Debug)]
+struct Posts {
+    checks: Vec<String>,
+    /// Other checks it posts only when an expression in its matrix's `exclude` doesn't leave their jobs out.
+    maybe: Vec<String>,
+    /// What a `continue-on-error:` from its matrix is for each of `checks`.
+    tolerated: Option<BTreeMap<String, Tolerated>>,
+}
 
 /// The matrix of `job`, expanded, or why it can't be; `None` for a job without one, or with a `uses:`,
 /// whose checks aren't named by it. `written` is each job of the workflow read again with its values as
@@ -222,19 +236,28 @@ fn checks_of(job: &Job<'_>, matrix: Result<Option<Matrix>, String>) -> Result<Po
     }
     if let Some(matrix) = matrix? {
         let names = matrix_names(&job.check, &matrix)?;
-        let tolerated = tolerance_key(job).map(|key| tolerated_by(key, &names, &matrix));
-        let mut checks: Vec<String> = Vec::new();
-        for name in names {
-            if !checks.contains(&name) {
-                checks.push(name);
+        let (mut checks, mut maybe): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        for ((_, sure), name) in matrix.combos.iter().zip(&names) {
+            let list = if *sure { &mut checks } else { &mut maybe };
+            if !list.contains(name) {
+                list.push(name.clone());
             }
         }
-        return Ok((checks, tolerated));
+        if checks.is_empty() && !maybe.is_empty() {
+            return Err("an exclude entry with an expression may leave out each job of its matrix".to_owned());
+        }
+        maybe.retain(|name| !checks.contains(name));
+        let tolerated = tolerance_key(job).map(|key| {
+            let mut all = tolerated_by(key, &names, &matrix);
+            all.retain(|name, _| checks.contains(name));
+            all
+        });
+        return Ok(Posts { checks, maybe, tolerated });
     }
     if job.check.contains("${{") {
         return Err("its name is an expression".to_owned());
     }
-    Ok((vec![job.check.clone()], None))
+    Ok(Posts { checks: vec![job.check.clone()], maybe: Vec::new(), tolerated: None })
 }
 
 /// The key of a `continue-on-error: ${{ matrix.<key> }}` of `job`.
@@ -249,8 +272,8 @@ fn tolerance_key<'a>(job: &Job<'a>) -> Option<&'a str> {
 /// of `matrix`.
 fn tolerated_by(key: &str, names: &[String], matrix: &Matrix) -> BTreeMap<String, Tolerated> {
     let mut out: BTreeMap<String, Tolerated> = BTreeMap::new();
-    for (combo, name) in matrix.combos.iter().zip(names) {
-        let one = tolerated_for(key, matrix, combo);
+    for (i, name) in names.iter().enumerate() {
+        let one = tolerated_by_job(key, matrix, i);
         let worst = out.entry(name.clone()).or_insert(Tolerated::No);
         if one > *worst {
             *worst = one;
@@ -259,14 +282,28 @@ fn tolerated_by(key: &str, names: &[String], matrix: &Matrix) -> BTreeMap<String
     out
 }
 
+/// What `continue-on-error: ${{ matrix.<key> }}` is for the job `index` of `matrix`: one that may be left out
+/// is never told to be lenient.
+fn tolerated_by_job(key: &str, matrix: &Matrix, index: usize) -> Tolerated {
+    let (combo, sure) = &matrix.combos[index];
+    match tolerated_for(key, matrix, combo) {
+        Tolerated::Yes if !sure => {
+            Tolerated::Unsure("which is true for a job that an exclude entry with an expression may leave out".to_owned())
+        }
+        other => other,
+    }
+}
+
 /// What `continue-on-error: ${{ matrix.<key> }}` is for the job `combo` of `matrix`. GitHub takes only
 /// a boolean there, so any other value, a missing one or text such as `'false'` isn't told.
 fn tolerated_for(key: &str, matrix: &Matrix, combo: &Combo) -> Tolerated {
-    match matrix.value(combo, &key.to_ascii_lowercase()) {
+    match matrix.value(combo, key) {
         Some(Value::Bool(false)) => Tolerated::No,
         Some(Value::Bool(true)) => Tolerated::Yes,
         Some(Value::Str(text)) => Tolerated::Unsure(format!("which is the text {text:?} for it, not true or false")),
-        Some(Value::Int(i)) => Tolerated::Unsure(format!("which is the number {i} for it, not true or false")),
+        Some(Value::Num(n)) => Tolerated::Unsure(format!("which is the number {n} for it, not true or false")),
+        Some(Value::Null | Value::Unknown(_)) => Tolerated::Unsure("which is null for it, not true or false".to_owned()),
+        Some(Value::List(_) | Value::Map(_)) => Tolerated::Unsure("which is a list or a mapping for it, not true or false".to_owned()),
         None => Tolerated::Unsure(format!("and its matrix gives it no {key}")),
     }
 }
@@ -276,12 +313,14 @@ fn whole_expression(text: &str) -> Option<&str> {
     text.strip_prefix("${{")?.strip_suffix("}}").map(str::trim)
 }
 
-/// The key of `matrix.<key>`, when that is all `expression` is.
+/// The key of `matrix.<key>`, when that is all `expression` is. A key of a mapping in the matrix follows
+/// its own after a dot: `job.os`.
 fn matrix_key(expression: &str) -> Option<&str> {
-    expression.strip_prefix("matrix.").filter(|key| {
+    let name = |key: &str| {
         key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    })
+    };
+    expression.strip_prefix("matrix.").filter(|path| path.split('.').all(name))
 }
 
 /// The most jobs GitHub makes of one matrix: more, and the run fails. It is also the most `include`
@@ -291,35 +330,176 @@ const MATRIX_JOBS: usize = 256;
 /// The most characters GitHub keeps of a matrix job's name: it cuts a longer one.
 const NAME_CHARS: usize = 100;
 
+/// The most lists and mappings one value of a matrix may be nested in.
+const MATRIX_DEPTH: usize = 8;
+
 /// A value of a matrix as GitHub reads it.
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
     Str(String),
-    /// A whole number GitHub prints as these digits.
-    Int(i64),
+    /// A number, as GitHub prints it: at most 15 digits, so it is that number exactly.
+    Num(String),
     Bool(bool),
+    Null,
+    List(Vec<Value>),
+    Map(Entries),
+    /// Only in an `exclude` entry: an expression that is one of these texts or falsy (`false`, `0`, `''` or
+    /// null), or without them anything.
+    Unknown(Option<Vec<Value>>),
+}
+
+/// A mapping of a matrix: each key with its value, in order.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Entries {
+    pairs: Vec<(String, Value)>,
+    /// Where each key of `pairs` is, by the key in lower case.
+    keys: BTreeMap<String, usize>,
+}
+
+impl Entries {
+    fn push(&mut self, key: String, value: Value) {
+        self.keys.insert(key.to_ascii_lowercase(), self.pairs.len());
+        self.pairs.push((key, value));
+    }
+
+    /// The value of `key`, in lower case: GitHub looks keys up without case.
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.keys.get(key).map(|i| &self.pairs[*i].1)
+    }
+}
+
+/// Whether a job of a matrix has the values of an entry. `Maybe` when an expression decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    No,
+    Maybe,
+    Yes,
+}
+
+impl From<bool> for Match {
+    fn from(yes: bool) -> Self {
+        if yes { Match::Yes } else { Match::No }
+    }
 }
 
 impl Value {
-    /// The value as GitHub writes it into a name.
-    fn text(&self) -> String {
+    /// The value as GitHub writes it into a name; `None` for null, a list or a mapping.
+    fn text(&self) -> Option<&str> {
         match self {
-            Value::Str(s) => s.clone(),
-            Value::Int(i) => i.to_string(),
-            Value::Bool(b) => b.to_string(),
+            Value::Str(s) | Value::Num(s) => Some(s),
+            Value::Bool(b) => Some(if *b { "true" } else { "false" }),
+            Value::Null | Value::List(_) | Value::Map(_) | Value::Unknown(_) => None,
         }
     }
 
-    /// Whether `self == other` in GitHub's expressions, which compare strings without case and
-    /// convert values of different types to numbers. What this can't tell is an error.
-    fn equals(&self, other: &Value) -> Result<bool, String> {
+    /// Each value in it that is no list or mapping, in the order written, as `Traverse` of GitHub's runner
+    /// goes through them, with where it is.
+    fn leaves(&self) -> Vec<(Vec<Step>, &Value)> {
+        fn walk<'a>(value: &'a Value, path: &mut Vec<Step>, out: &mut Vec<(Vec<Step>, &'a Value)>) {
+            match value {
+                Value::List(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        path.push(Step::Index(i));
+                        walk(item, path, out);
+                        path.pop();
+                    }
+                }
+                Value::Map(entries) => {
+                    for (key, item) in &entries.pairs {
+                        path.push(Step::Key(key.to_ascii_lowercase().into()));
+                        walk(item, path, out);
+                        path.pop();
+                    }
+                }
+                leaf => out.push((path.clone(), leaf)),
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut Vec::new(), &mut out);
+        out
+    }
+
+    /// The value at `path` in it. GitHub reads one that isn't there as null.
+    fn at(&self, path: &[Step]) -> Result<&Value, String> {
+        let mut value = self;
+        for step in path {
+            value = match (value, step) {
+                (Value::Map(entries), Step::Key(key)) => entries.value(key).unwrap_or(&Value::Null),
+                (Value::List(items), Step::Index(i)) => items.get(*i).unwrap_or(&Value::Null),
+                // GitHub then converts the key to a number, or the index to text.
+                (Value::Map(_), Step::Index(_)) | (Value::List(_), Step::Key(_)) => {
+                    return Err("it compares a list with a mapping".to_owned());
+                }
+                _ => &Value::Null,
+            };
+        }
+        Ok(value)
+    }
+
+    /// Whether `self == other` in GitHub's expressions, where `other` is no list or mapping: strings compare
+    /// without case, and values of different types as numbers. What this can't tell is an error.
+    fn equals(&self, other: &Value) -> Result<Match, String> {
         match (self, other) {
-            (Value::Str(a), Value::Str(b)) if a == b => Ok(true),
-            (Value::Str(a), Value::Str(b)) if a.is_ascii() && b.is_ascii() => Ok(a.eq_ignore_ascii_case(b)),
-            (Value::Str(a), Value::Str(b)) => Err(format!("it compares {a:?} with {b:?}, which GitHub compares without case")),
-            (Value::Int(a), Value::Int(b)) => Ok(a == b),
-            (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
-            (a, b) => Err(format!("it compares {} with {}, values of different types", a.text(), b.text())),
+            (_, Value::Unknown(None)) => Ok(Match::Maybe),
+            (_, Value::Unknown(Some(texts))) => {
+                // Each falsy value is null, or the number 0 where the types differ.
+                let mut any = self.equals(&Value::Null)?;
+                for text in texts {
+                    any = any.max(self.equals(text)?);
+                }
+                Ok(any.min(Match::Maybe))
+            }
+            // A list or a mapping equals only itself.
+            (Value::List(_) | Value::Map(_) | Value::Unknown(_), _) | (_, Value::List(_) | Value::Map(_)) => Ok(Match::No),
+            (Value::Str(a), Value::Str(b)) => match equal_without_case(a, b) {
+                Some(equal) => Ok(equal.into()),
+                None => Err(format!("it compares {a:?} with {b:?}, which GitHub compares without case")),
+            },
+            (Value::Null, Value::Null) => Ok(Match::Yes),
+            (Value::Bool(a), Value::Bool(b)) => Ok((a == b).into()),
+            (a, b) => Ok(matches!((a.as_number()?, b.as_number()?), (Some(a), Some(b)) if a == b).into()),
+        }
+    }
+
+    /// The value as the number GitHub converts it to for a comparison, as it prints it. `None` when it equals
+    /// no number a matrix has here: text that isn't one, or is infinite.
+    fn as_number(&self) -> Result<Option<String>, String> {
+        let text = match self {
+            Value::Num(n) => return Ok(Some(n.clone())),
+            Value::Bool(b) => return Ok(Some(if *b { "1" } else { "0" }.to_owned())),
+            Value::Null => return Ok(Some("0".to_owned())),
+            Value::List(_) | Value::Map(_) | Value::Unknown(_) => return Ok(None),
+            Value::Str(text) => text.trim(),
+        };
+        // .NET allows zero bytes after a number.
+        let unsure = || Err(format!("it compares the text {text:?} with a number"));
+        if text.contains('\0') {
+            return unsure();
+        }
+        match number(text) {
+            _ if text.is_empty() => Ok(Some("0".to_owned())),
+            Number::No => Ok(None),
+            Number::Is(n) if n == "-0" => Ok(Some("0".to_owned())),
+            Number::Is(n) => Ok(Some(n)),
+            Number::Unsure => unsure(),
+        }
+    }
+}
+
+/// Whether two texts are equal without case, as .NET's `OrdinalIgnoreCase` compares them: one character with
+/// one, by its upper case. `None` when they differ only in the case of characters outside ASCII: which of
+/// those .NET pairs depends on its version and how it is set up, and the runner's source doesn't say.
+fn equal_without_case(a: &str, b: &str) -> Option<bool> {
+    // Upper case by way of lower case, so that any two characters some system could pair are the same here.
+    let folded = |c: char| c.to_lowercase().flat_map(char::to_uppercase).collect::<String>();
+    let (mut left, mut right) = (a.chars(), b.chars());
+    let mut sure = true;
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return sure.then_some(true),
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => {}
+            (Some(a), Some(b)) if !(a.is_ascii() && b.is_ascii()) && folded(a) == folded(b) => sure = false,
+            _ => return Some(false),
         }
     }
 }
@@ -398,9 +578,9 @@ fn matrix_entries<'a>(node: &'a Yaml<'a>, what: &str) -> Result<Vec<(String, &'a
         if matches!(k, Yaml::Representation(text, ScalarStyle::Plain, None) if text == "<<") {
             return Err(format!("{what} has a merge key"));
         }
-        let key = match matrix_value(k, &format!("a key of {what}"))? {
-            Value::Str(key) if key.is_ascii() => key,
-            other => return Err(format!("{what} has the key {}, which isn't a name in ASCII", other.text())),
+        let key = match matrix_scalar(k, &format!("a key of {what}"))? {
+            Value::Str(key) if key.is_ascii() && !key.is_empty() => key,
+            other => return Err(format!("{what} has the key {:?}, which isn't a name in ASCII", other.text().unwrap_or("null"))),
         };
         if !seen.insert(key.to_ascii_lowercase()) {
             return Err(format!("{what} has the key {key} twice, as GitHub reads keys without case"));
@@ -419,12 +599,35 @@ fn matrix_list<'a>(node: &'a Yaml<'a>, what: &str) -> Result<&'a [Yaml<'a>], Str
     }
 }
 
+/// A value as written, read as GitHub reads it: a list or a mapping of values, or a scalar
+/// ([`matrix_scalar`]). `open` says whether an expression may stand for one, as in an `exclude` entry.
+fn matrix_value(node: &Yaml<'_>, what: &str, open: bool, depth: usize) -> Result<Value, String> {
+    if depth > MATRIX_DEPTH {
+        return Err(format!("{what} is nested more than {MATRIX_DEPTH} deep"));
+    }
+    match node {
+        Yaml::Sequence(items) => {
+            let items = items.iter().map(|item| matrix_value(item, what, open, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+            // GitHub puts the items of an expression that is a list in its place, which moves those after it.
+            Ok(if items.contains(&Value::Unknown(None)) { Value::Unknown(None) } else { Value::List(items) })
+        }
+        Yaml::Mapping(_) => {
+            let mut entries = Entries::default();
+            for (key, node) in matrix_entries(node, what)? {
+                entries.push(key, matrix_value(node, what, open, depth + 1)?);
+            }
+            Ok(Value::Map(entries))
+        }
+        Yaml::Representation(text, _, None) if open && text.contains("${{") => Ok(Value::Unknown(possible_texts(text))),
+        _ => matrix_scalar(node, what),
+    }
+}
+
 /// A scalar as written, read as GitHub's YAML reads it: quoted, a string; plain, YAML 1.2's core
-/// schema. A null, a fraction, a number GitHub wouldn't print as its digits, a tag, an expression
-/// or a list or mapping is an error.
-fn matrix_value(node: &Yaml<'_>, what: &str) -> Result<Value, String> {
+/// schema. A number GitHub may print another way than here, a tag or an expression is an error.
+fn matrix_scalar(node: &Yaml<'_>, what: &str) -> Result<Value, String> {
     let Yaml::Representation(text, style, tag) = node else {
-        return Err(format!("{what} is a list or a mapping"));
+        return Err(format!("{what} can't be read as one value"));
     };
     if tag.is_some() {
         return Err(format!("{what} has a tag"));
@@ -436,86 +639,120 @@ fn matrix_value(node: &Yaml<'_>, what: &str) -> Result<Value, String> {
         return Ok(Value::Str(text.clone().into_owned()));
     }
     match text.as_ref() {
-        "" | "~" | "null" | "Null" | "NULL" => return Err(format!("{what} is null")),
+        "" | "~" | "null" | "Null" | "NULL" => return Ok(Value::Null),
         "true" | "True" | "TRUE" => return Ok(Value::Bool(true)),
         "false" | "False" | "FALSE" => return Ok(Value::Bool(false)),
         _ => {}
     }
-    match whole_number(text) {
-        Whole::Is(i) => Ok(Value::Int(i)),
-        Whole::No if !is_fraction(text) => Ok(Value::Str(text.clone().into_owned())),
-        Whole::No | Whole::Unsure => Err(format!("{what} is the number {text}, which GitHub may print another way")),
+    let endless = matches!(text.strip_prefix(['-', '+']).unwrap_or(text), ".inf" | ".Inf" | ".INF");
+    match number(text) {
+        Number::Is(n) if n != "-0" => Ok(Value::Num(n)),
+        Number::No if !endless && !matches!(text.as_ref(), ".nan" | ".NaN" | ".NAN") => Ok(Value::Str(text.clone().into_owned())),
+        _ => Err(format!("{what} is the number {text}, which GitHub may print another way")),
     }
 }
 
-/// What a plain scalar is as a whole number of GitHub's YAML.
-enum Whole {
+/// The texts that `text`, a value with an expression in it, can be when it isn't falsy; `None` when it can be
+/// anything. Read are texts joined by `&&` and `||`, with any other condition before an `&&`:
+/// `github.event_name == 'push' && 'macos-latest'`.
+fn possible_texts(text: &str) -> Option<Vec<Value>> {
+    let expression = whole_expression(text).filter(|e| !e.contains("${{") && !e.contains("}}"))?;
+    // `a && b` is `b`, or `a` when that is falsy; `a || b` is `a` when that is truthy, or else `b`.
+    let texts = split_outside(expression, "||")?.into_iter().map(|side| {
+        let last = split_outside(side, "&&")?.pop()?.trim();
+        let quoted = last.strip_prefix('\'')?.strip_suffix('\'')?;
+        // A quote in a text is written twice.
+        let inner = quoted.replace("''", "");
+        (!inner.contains('\'')).then(|| Value::Str(quoted.replace("''", "'")))
+    });
+    texts.collect()
+}
+
+/// `expression` split at each `operator` that is outside its quoted texts, parentheses and brackets; `None`
+/// when those don't close.
+fn split_outside<'a>(expression: &'a str, operator: &str) -> Option<Vec<&'a str>> {
+    let (mut parts, mut start) = (Vec::new(), 0);
+    let (mut quoted, mut depth) = (false, 0_usize);
+    for (i, c) in expression.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.checked_sub(1)?,
+            _ if depth == 0 && i >= start && expression[i..].starts_with(operator) => {
+                parts.push(&expression[start..i]);
+                start = i + operator.len();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&expression[start..]);
+    (!quoted && depth == 0).then_some(parts)
+}
+
+/// What a text is as a number of GitHub's YAML and expressions.
+#[derive(Debug, PartialEq)]
+enum Number {
     /// Not one.
     No,
-    /// One GitHub prints as these digits.
-    Is(i64),
-    /// One GitHub prints as other than its digits (`-0`, more than 15 digits), or wraps (hex or
-    /// octal past 32 bits).
+    /// One, as GitHub prints it. `-0` stays apart, as .NET's versions print it in two ways.
+    Is(String),
+    /// One of more than 15 digits, which may lose some; one GitHub prints with an exponent; or hex or
+    /// octal past 31 bits, which wraps.
     Unsure,
 }
 
-/// `text` as a whole number of GitHub's YAML: decimal with a sign, `0x` hex or `0o` octal.
-fn whole_number(text: &str) -> Whole {
-    let digits = |s: &str, radix: u32| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
-    let small = |s: &str, radix: u32| match i64::from_str_radix(s, radix) {
-        Ok(i) if i <= i64::from(i32::MAX) => Whole::Is(i),
-        _ => Whole::Unsure,
-    };
-    if let Some(hex) = text.strip_prefix("0x").filter(|s| digits(s, 16)) {
-        return small(hex, 16);
-    }
-    if let Some(octal) = text.strip_prefix("0o").filter(|s| digits(s, 8)) {
-        return small(octal, 8);
-    }
-    let (negative, body) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
-    };
-    if !digits(body, 10) {
-        return Whole::No;
-    }
-    let body = body.trim_start_matches('0');
-    if body.len() > 15 || (negative && body.is_empty()) {
-        return Whole::Unsure;
-    }
-    match if body.is_empty() { Ok(0) } else { body.parse::<i64>() } {
-        Ok(value) => Whole::Is(if negative { -value } else { value }),
-        Err(_) => Whole::Unsure,
-    }
-}
-
-/// Whether GitHub's YAML reads the plain `text` as a number that isn't whole: `.inf`, `.nan`, or
-/// `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`.
-fn is_fraction(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(text, ".nan" | ".NaN" | ".NAN") {
-        return true;
-    }
-    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let whole = digits(unsigned);
-    let rest = &unsigned[whole..];
-    let (fraction, rest) = match rest.strip_prefix('.') {
-        Some(after) => {
-            let n = digits(after);
-            (n, &after[n..])
+/// `text` as a number: `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`, `0x` hex or `0o` octal, printed
+/// as .NET's `G15` does. Up to 15 digits a double keeps them all, so they are taken from the text.
+fn number(text: &str) -> Number {
+    for (prefix, radix) in [("0x", 16), ("0o", 8)] {
+        if let Some(digits) = text.strip_prefix(prefix).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_digit(radix))) {
+            return match i32::from_str_radix(digits, radix) {
+                Ok(i) => Number::Is(i.to_string()),
+                Err(_) => Number::Unsure,
+            };
         }
-        None => (0, rest),
+    }
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let sign = if text.starts_with('-') { "-" } else { "" };
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
     };
-    if whole == 0 && fraction == 0 {
-        return false;
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let power = exponent.map(|e| e.strip_prefix(['-', '+']).unwrap_or(e));
+    if !digits(whole) || !digits(fraction) || (whole.is_empty() && fraction.is_empty()) || power.is_some_and(|e| e.is_empty() || !digits(e))
+    {
+        return Number::No;
     }
-    if rest.is_empty() {
-        return true;
+    let all = format!("{whole}{fraction}");
+    let leading = all.len() - all.trim_start_matches('0').len();
+    let kept = all.trim_matches('0');
+    if kept.is_empty() {
+        return Number::Is(format!("{sign}0"));
     }
-    rest.strip_prefix(['e', 'E'])
-        .map(|exp| exp.strip_prefix(['-', '+']).unwrap_or(exp))
-        .is_some_and(|exp| digits(exp) > 0 && digits(exp) == exp.len())
+    // Where the point is, counted from the first digit kept.
+    let place = exponent.map_or(Some(0), |e| e.parse::<i64>().ok()).and_then(|e| {
+        let before = i64::try_from(whole.len()).ok()?.checked_sub(i64::try_from(leading).ok()?)?;
+        before.checked_add(e)
+    });
+    match place {
+        // `G15` writes no exponent from 0.0001 up to 15 digits before the point.
+        Some(place @ -3..=15) if kept.len() <= 15 => {
+            let zeros = |n: i64| "0".repeat(usize::try_from(n).unwrap_or(0));
+            let len = i64::try_from(kept.len()).unwrap_or(0);
+            Number::Is(if place <= 0 {
+                format!("{sign}0.{}{kept}", zeros(-place))
+            } else if place >= len {
+                format!("{sign}{kept}{}", zeros(place - len))
+            } else {
+                let (whole, fraction) = kept.split_at(usize::try_from(place).unwrap_or(0));
+                format!("{sign}{whole}.{fraction}")
+            })
+        }
+        _ => Number::Unsure,
+    }
 }
 
 /// The most values compared and copied to expand one matrix: past it, a matrix is too costly to
@@ -531,23 +768,26 @@ enum Combo {
     Own(usize),
 }
 
-/// An `include` entry: the values that pick the combinations it adds to, as an index of a list
-/// and a value, and every value it has, as written.
+/// An `include` entry: the values that pick the combinations it adds to, and every value it has.
 struct Include {
     filter: Filter,
-    entries: Vec<(String, Value)>,
-    /// Where each key of `entries` is, by the key in lower case.
-    keys: BTreeMap<String, usize>,
+    entries: Entries,
 }
 
-/// Values that pick combinations of a matrix: the index of a list, and a value of it.
-type Filter = Vec<(usize, Value)>;
+/// Where to go in a value: to a key, in lower case, or an item.
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Key(Rc<str>),
+    Index(usize),
+}
 
-impl Include {
-    /// The value of `key`, in lower case: GitHub looks keys up without case.
-    fn value(&self, key: &str) -> Option<&Value> {
-        self.keys.get(key).map(|i| &self.entries[*i].1)
-    }
+/// Values that pick combinations of a matrix, one by one as GitHub compares them: the index of a list, where
+/// in its value, and the value there, no list or mapping. An empty list or mapping compares nothing.
+type Filter = Vec<(usize, Vec<Step>, Value)>;
+
+/// Adds to `filter` what `value`, given for the list `index`, compares.
+fn compare_in(filter: &mut Filter, index: usize, value: &Value) {
+    filter.extend(value.leaves().into_iter().map(|(path, leaf)| (index, path, leaf.clone())));
 }
 
 /// The jobs a matrix makes.
@@ -557,7 +797,8 @@ struct Matrix {
     /// Where each list is, by its key in lower case.
     lists: BTreeMap<String, usize>,
     includes: Vec<Include>,
-    combos: Vec<Combo>,
+    /// Each job, and whether GitHub makes it for sure: an expression in an `exclude` entry may leave it out.
+    combos: Vec<(Combo, bool)>,
 }
 
 impl Matrix {
@@ -569,7 +810,7 @@ impl Matrix {
             Combo::Own(entry) => {
                 let entry = &self.includes[*entry];
                 let (picked, added): (Vec<_>, Vec<_>) =
-                    entry.entries.iter().partition(|(key, _)| self.list(&key.to_ascii_lowercase()).is_some());
+                    entry.entries.pairs.iter().partition(|(key, _)| self.list(&key.to_ascii_lowercase()).is_some());
                 picked.into_iter().chain(added).map(|(_, value)| value).collect()
             }
         }
@@ -580,31 +821,44 @@ impl Matrix {
         self.lists.get(key).copied()
     }
 
-    /// The value of `key`, in lower case, in `combo`.
+    /// The value of `key` in `combo`: a key of the matrix, and after each dot one of the mapping there.
     fn value(&self, combo: &Combo, key: &str) -> Option<&Value> {
-        match combo {
-            Combo::Of { values, added } => match self.list(key) {
+        let key = key.to_ascii_lowercase();
+        let mut path = key.split('.');
+        let first = path.next()?;
+        let value = match combo {
+            Combo::Of { values, added } => match self.list(first) {
                 Some(list) => Some(&self.vectors[list].1[values[list]]),
-                None => added.iter().rev().find_map(|entry| self.includes[*entry].value(key)),
+                None => added.iter().rev().find_map(|entry| self.includes[*entry].entries.value(first)),
             },
-            Combo::Own(entry) => self.includes[*entry].value(key),
-        }
+            Combo::Own(entry) => self.includes[*entry].entries.value(first),
+        };
+        path.try_fold(value?, |value, key| match value {
+            Value::Map(entries) => entries.value(key),
+            _ => None,
+        })
     }
 }
 
-/// Whether the combination `values` of `vectors` has each value of `filter`.
-fn picks(vectors: &[(String, Vec<Value>)], filter: &Filter, values: &[usize]) -> Result<bool, String> {
-    for (list, want) in filter {
-        if !vectors[*list].1[values[*list]].equals(want)? {
-            return Ok(false);
+/// Whether the combination `values` of `vectors` has each value of `filter`. One it doesn't have settles it,
+/// whatever can't be told of the others.
+fn picks(vectors: &[(String, Vec<Value>)], filter: &Filter, values: &[usize]) -> Result<Match, String> {
+    let mut all = Ok(Match::Yes);
+    for (list, path, want) in filter {
+        match vectors[*list].1[values[*list]].at(path).and_then(|value| value.equals(want)) {
+            Ok(Match::No) => return Ok(Match::No),
+            Ok(one) => all = all.map(|all| one.min(all)),
+            Err(why) => all = Err(why),
         }
     }
-    Ok(true)
+    all
 }
 
 /// The jobs a matrix makes, as GitHub's runner builds them: every combination of its lists' values,
 /// less those an `exclude` entry matches, each with the values of the `include` entries that match
-/// it; then each `include` entry that matched none, as a job of its own.
+/// it; then each `include` entry that matched none, as a job of its own. A combination that an `exclude`
+/// entry matches only for some values of an expression is a job that isn't sure, and so is that of an
+/// `include` entry that matches no other combination.
 fn expand(matrix: &Yaml<'_>) -> Result<Matrix, String> {
     let mut vectors: Vec<(String, Vec<Value>)> = Vec::new();
     let (mut include, mut exclude): (&[Yaml<'_>], &[Yaml<'_>]) = (&[], &[]);
@@ -615,7 +869,7 @@ fn expand(matrix: &Yaml<'_>) -> Result<Matrix, String> {
             _ => {
                 let mut values = Vec::new();
                 for item in matrix_list(node, &format!("its {key}"))? {
-                    values.push(matrix_value(item, &format!("a value of {key}"))?);
+                    values.push(matrix_value(item, &format!("a value of {key}"), false, 0)?);
                 }
                 if values.is_empty() {
                     return Err(format!("its {key} has no values"));
@@ -639,13 +893,20 @@ fn expand(matrix: &Yaml<'_>) -> Result<Matrix, String> {
     }
     let lists: BTreeMap<String, usize> = vectors.iter().enumerate().map(|(i, (key, _))| (key.to_ascii_lowercase(), i)).collect();
     let (excludes, includes) = filters(&lists, exclude, include)?;
-    let compared: usize = excludes.iter().map(Vec::len).chain(includes.iter().map(|entry| entry.filter.len())).sum();
-    if product.saturating_mul(vectors.len().saturating_add(compared).saturating_add(includes.len())) > MATRIX_STEPS {
+    let cost = |(_, _, want): &(usize, Vec<Step>, Value)| match want {
+        Value::Unknown(Some(texts)) => texts.len() + 1,
+        _ => 1,
+    };
+    let compared: usize = excludes.iter().chain(includes.iter().map(|entry| &entry.filter)).flatten().map(cost).sum();
+    // The values a name is put together from: at most the most of each list.
+    let named: usize = vectors.iter().map(|(_, list)| list.iter().map(|value| value.leaves().len()).max().unwrap_or(0).max(1)).sum();
+    if product.saturating_mul(named.saturating_add(compared).saturating_add(includes.len())) > MATRIX_STEPS {
         return Err(format!("it takes more than {MATRIX_STEPS} steps to expand"));
     }
 
-    let mut combos: Vec<Combo> = Vec::new();
-    let mut used = vec![false; includes.len()];
+    let mut combos: Vec<(Combo, bool)> = Vec::new();
+    // Whether each include entry matches a job.
+    let mut used = vec![Match::No; includes.len()];
     'combos: for index in 0..product {
         let mut values = Vec::with_capacity(vectors.len());
         let mut block = product;
@@ -653,21 +914,24 @@ fn expand(matrix: &Yaml<'_>) -> Result<Matrix, String> {
             block /= list.len();
             values.push((index / block) % list.len());
         }
+        let mut sure = true;
         for filter in &excludes {
-            if picks(&vectors, filter, &values)? {
-                continue 'combos;
+            match picks(&vectors, filter, &values)? {
+                Match::Yes => continue 'combos,
+                Match::Maybe => sure = false,
+                Match::No => {}
             }
         }
         let mut added = Vec::new();
         for (i, (entry, used)) in includes.iter().zip(used.iter_mut()).enumerate() {
-            if picks(&vectors, &entry.filter, &values)? {
-                *used = true;
+            if picks(&vectors, &entry.filter, &values)? == Match::Yes {
+                *used = (*used).max(if sure { Match::Yes } else { Match::Maybe });
                 added.push(i);
             }
         }
-        combos.push(Combo::Of { values, added });
+        combos.push((Combo::Of { values, added }, sure));
     }
-    combos.extend(used.iter().enumerate().filter(|(_, used)| !**used).map(|(i, _)| Combo::Own(i)));
+    combos.extend(used.iter().enumerate().filter(|(_, used)| **used != Match::Yes).map(|(i, used)| (Combo::Own(i), *used == Match::No)));
     if combos.len() > MATRIX_JOBS {
         return Err(format!("it makes more than {MATRIX_JOBS} jobs, GitHub's limit"));
     }
@@ -680,28 +944,27 @@ fn filters(lists: &BTreeMap<String, usize>, exclude: &[Yaml<'_>], include: &[Yam
     let list = |key: &str| lists.get(&key.to_ascii_lowercase()).copied();
     let mut excludes = Vec::new();
     for item in exclude {
-        let mut filter = Vec::new();
-        for (key, node) in matrix_entries(item, "an exclude entry")? {
-            let index = list(&key).ok_or_else(|| format!("an exclude entry names {key}, which isn't one of its lists"))?;
-            filter.push((index, matrix_value(node, "a value of an exclude entry")?));
-        }
-        if filter.is_empty() {
+        let (mut filter, entries) = (Vec::new(), matrix_entries(item, "an exclude entry")?);
+        if entries.is_empty() {
             return Err("an exclude entry is empty".to_owned());
+        }
+        for (key, node) in entries {
+            let index = list(&key).ok_or_else(|| format!("an exclude entry names {key}, which isn't one of its lists"))?;
+            compare_in(&mut filter, index, &matrix_value(node, "a value of an exclude entry", true, 0)?);
         }
         excludes.push(filter);
     }
     let mut includes = Vec::new();
     for item in include {
-        let mut entry = Include { filter: Vec::new(), entries: Vec::new(), keys: BTreeMap::new() };
+        let mut entry = Include { filter: Vec::new(), entries: Entries::default() };
         for (key, node) in matrix_entries(item, "an include entry")? {
-            let value = matrix_value(node, "a value of an include entry")?;
+            let value = matrix_value(node, "a value of an include entry", false, 0)?;
             if let Some(index) = list(&key) {
-                entry.filter.push((index, value.clone()));
+                compare_in(&mut entry.filter, index, &value);
             }
-            entry.keys.insert(key.to_ascii_lowercase(), entry.entries.len());
-            entry.entries.push((key, value));
+            entry.entries.push(key, value);
         }
-        if entry.entries.is_empty() {
+        if entry.entries.pairs.is_empty() {
             return Err("an include entry is empty".to_owned());
         }
         includes.push(entry);
@@ -716,23 +979,50 @@ fn matrix_names(check: &str, matrix: &Matrix) -> Result<Vec<String>, String> {
         return Err(format!("its name has more than {NAME_CHARS} expressions"));
     }
     let mut names: Vec<String> = Vec::new();
-    for combo in &matrix.combos {
+    for (combo, _) in &matrix.combos {
         let name = if check.contains("${{") {
             let name = put_in(check, matrix, combo)?;
             if name.is_empty() || name.trim() != name {
                 return Err(format!("its name is {name:?} for one of its jobs, which GitHub may change"));
             }
+            if name.encode_utf16().count() > NAME_CHARS {
+                return Err(format!("the name of one of its jobs is longer than {NAME_CHARS} characters, which GitHub cuts"));
+            }
             name
         } else {
-            let values: Vec<String> = matrix.named(combo).iter().map(|value| value.text()).filter(|text| !text.is_empty()).collect();
-            if values.is_empty() { check.to_owned() } else { format!("{check} ({})", values.join(", ")) }
+            default_name(check, &matrix.named(combo))?
         };
-        if name.encode_utf16().count() > NAME_CHARS {
-            return Err(format!("the name of one of its jobs is longer than {NAME_CHARS} characters, which GitHub cuts"));
-        }
         names.push(name);
     }
     Ok(names)
+}
+
+/// The name GitHub's `JobNameBuilder` gives a job without an expression in its name: `check`, then each of
+/// `values`, or what is in them, without the empty ones. One of more than 100 characters, counted in UTF-16 as
+/// .NET does, is cut to 97 and `...`.
+fn default_name(check: &str, values: &[&Value]) -> Result<String, String> {
+    let (mut name, mut open) = (check.to_owned(), false);
+    for (_, value) in values.iter().flat_map(|value| value.leaves()) {
+        let Some(text) = value.text().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        name.push_str(if open { ", " } else { " (" });
+        open = true;
+        // No more than decides where it is cut.
+        name.extend(text.chars().take(NAME_CHARS + 1));
+        if name.len() > 4 * NAME_CHARS {
+            break;
+        }
+    }
+    if open {
+        name.push(')');
+    }
+    if name.encode_utf16().count() <= NAME_CHARS {
+        return Ok(name);
+    }
+    let units: Vec<u16> = name.encode_utf16().take(NAME_CHARS - 3).collect();
+    let cut = String::from_utf16(&units).map_err(|_| "GitHub cuts the name of one of its jobs inside a character".to_owned())?;
+    Ok(format!("{cut}..."))
 }
 
 /// `template` with each `${{ matrix.<key> }}` replaced by the value of `combo`. Any other
@@ -746,10 +1036,10 @@ fn put_in(template: &str, matrix: &Matrix, combo: &Combo) -> Result<String, Stri
         let expression = after[..end].trim();
         let key =
             matrix_key(expression).ok_or_else(|| format!("its name has the expression `{expression}`, which isn't one matrix value"))?;
-        let value = matrix
-            .value(combo, &key.to_ascii_lowercase())
-            .ok_or_else(|| format!("its name has matrix.{key}, which one of its jobs doesn't have"))?;
-        out.push_str(&value.text());
+        let value = matrix.value(combo, key).ok_or_else(|| format!("its name has matrix.{key}, which one of its jobs doesn't have"))?;
+        let text =
+            value.text().ok_or_else(|| format!("its name has matrix.{key}, which is null, a list or a mapping in one of its jobs"))?;
+        out.push_str(text);
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -1605,7 +1895,7 @@ jobs:
         let written = load_as_written(&text);
         let written = written.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs));
         let job = Job { id: "test".to_owned(), check, checks: None, tolerated: None, worst: None, fields };
-        checks_of(&job, matrix_of("w.yml", &job, Some(&written))).map(|(checks, _)| checks)
+        checks_of(&job, matrix_of("w.yml", &job, Some(&written))).map(|posts| posts.checks)
     }
 
     fn matrix(matrix: &str) -> Result<Vec<String>, String> {
@@ -1669,17 +1959,21 @@ jobs:
         );
         // Values GitHub prints another way, or that aren't one value, can't be named.
         for (values, why) in [
-            ("[3.10]", "the number 3.10"),
             ("[-0]", "the number -0"),
-            ("[1e3]", "the number 1e3"),
+            ("[-0.0]", "the number -0.0"),
+            ("[1e15]", "the number 1e15"),
+            ("[0.00001]", "the number 0.00001"),
             ("[.inf]", "the number .inf"),
+            ("[-.INF]", "the number -.INF"),
+            ("[.nan]", "the number .nan"),
             ("[1234567890123456]", "the number 1234567890123456"),
+            ("[1.234567890123456]", "the number 1.234567890123456"),
             ("[0x80000000]", "the number 0x80000000"),
-            ("[~]", "is null"),
-            ("[null]", "is null"),
+            ("[{v: [-0]}]", "the number -0"),
+            ("[{v: '${{ inputs.x }}'}]", "is an expression"),
+            ("[{v: 1, V: 2}]", "twice"),
+            ("[[[[[[[[[[a]]]]]]]]]]", "nested more than 8 deep"),
             ("[!!str x]", "has a tag"),
-            ("[{version: 14}]", "a list or a mapping"),
-            ("[[a]]", "a list or a mapping"),
             ("['${{ inputs.x }}']", "is an expression"),
             ("${{ fromJSON(inputs.x) }}", "its os is an expression"),
             ("a", "its os isn't a list"),
@@ -1746,8 +2040,11 @@ jobs:
             ("    name: ${{ github.ref }} ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [a]\n", "isn't one matrix value"),
             ("    name: ${{ matrix.os\n    strategy:\n      matrix:\n        os: [a]\n", "without `}}`"),
             ("    name: ' ${{ matrix.os }}'\n    strategy:\n      matrix:\n        os: [a]\n", "which GitHub may change"),
-            // Values of different types, or text outside ASCII, compared.
-            ("    strategy:\n      matrix:\n        os: [1]\n        exclude:\n          - os: '1'\n", "values of different types"),
+            // Text compared with a number that isn't kept exactly, or that differs only in the case of other letters.
+            ("    strategy:\n      matrix:\n        os: [1]\n        exclude:\n          - os: '1234567890123456'\n", "with a number"),
+            ("    strategy:\n      matrix:\n        os: [[a]]\n        exclude:\n          - os: {a: b}\n", "a list with a mapping"),
+            ("    name: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [{a: b}]\n", "null, a list or a mapping"),
+            ("    name: ${{ matrix.os.c }}\n    strategy:\n      matrix:\n        os: [{a: b}]\n", "matrix.os.c, which one"),
             ("    strategy:\n      matrix:\n        os: [é]\n        include:\n          - os: É\n", "without case"),
             // What GitHub itself refuses.
             ("    strategy:\n      matrix:\n        os: [a]\n        exclude:\n          - v: 1\n", "isn't one of its lists"),
@@ -1764,13 +2061,276 @@ jobs:
             let found = checks(job);
             assert!(found.as_ref().is_err_and(|e| e.contains(why)), "{job}: {found:?}");
         }
-        // A name GitHub cuts, put together or by default; 100 characters is kept.
+        // A name put together that GitHub may cut; 100 characters is kept.
         let long = format!("    name: a${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: ['{}']\n", "x".repeat(100));
         assert!(checks(&long).is_err_and(|e| e.contains("longer than 100")));
-        assert!(matrix(&format!("        os: ['{}']\n", "x".repeat(94))).is_err_and(|e| e.contains("longer than 100")));
         assert_eq!(matrix(&format!("        os: ['{}']\n", "x".repeat(93))).map(|n| n[0].len()), Ok(100));
         let long = format!("    name: ${{{{ matrix.os }}}}\n    strategy:\n      matrix:\n        os: ['{}']\n", "x".repeat(100));
         assert_eq!(checks(&long).map(|n| n[0].len()), Ok(100));
+    }
+
+    /// #102: a name has every value in a list or a mapping, in the order written, as `MatrixBuilder` and
+    /// `Traverse` of GitHub's runner go through them.
+    #[test]
+    fn a_matrix_of_mappings_and_lists_is_named_by_every_value_in_them() {
+        for (values, expected) in [
+            ("[{version: 14}, {version: 20, env: x}]", &["test (14)", "test (20, x)"][..]),
+            ("[{b: 1, a: {z: [2, 3], y: ''}, c: ~}]", &["test (1, 2, 3)"]),
+            ("[[a, b], [c]]", &["test (a, b)", "test (c)"]),
+            ("[{}, [], ~]", &["test"]),
+        ] {
+            assert_eq!(matrix(&format!("        os: {values}\n")), names(expected), "{values}");
+        }
+        // An include entry of its own too.
+        assert_eq!(matrix("        include:\n          - {node: {v: 1, w: [2]}, os: a}\n"), names(&["test (1, 2, a)"]));
+        // fd's and bat's way to name them.
+        let job = "    name: ${{ matrix.job.target }} (${{ matrix.Job.OS }})\n    strategy:\n      matrix:\n        job:\n          - { target: t1, os: o1, use-cross: true }\n          - { target: t2, os: o2             }\n";
+        assert_eq!(checks(job), names(&["t1 (o1)", "t2 (o2)"]));
+    }
+
+    /// `include` and `exclude` match each value in them, and one a combination doesn't have is null.
+    #[test]
+    fn include_and_exclude_match_mappings_value_by_value() {
+        let node = "        node: [{v: 14}, {v: 20, env: x}]\n";
+        for (entry, expected) in [
+            ("exclude:\n          - node: {V: 14}", &["test (20, x)"][..]),
+            ("exclude:\n          - node: {v: 20, env: y}", &["test (14)", "test (20, x)"]),
+            ("exclude:\n          - node: {env: ~}", &["test (20, x)"]),
+            // Nothing in it to compare, so it matches each.
+            ("exclude:\n          - {node: {}}\n        include:\n          - node: 1", &["test (1)"]),
+            // A mapping equals no other value, and has no key in it that text has.
+            ("exclude:\n          - node: 14", &["test (14)", "test (20, x)"]),
+            ("include:\n          - {node: {v: 14}, more: 1}", &["test (14)", "test (20, x)"]),
+            ("include:\n          - {node: {v: 16}, more: 1}", &["test (14)", "test (20, x)", "test (16, 1)"]),
+        ] {
+            assert_eq!(matrix(&format!("{node}        {entry}\n")), names(expected), "{entry}");
+        }
+        let lists = "        a: [[1, 2], [1], x]\n        exclude:\n          - a: ";
+        assert_eq!(matrix(&format!("{lists}[1]\n")), names(&["test (x)"]));
+        assert_eq!(matrix(&format!("{lists}[1, 2]\n")), names(&["test (1)", "test (x)"]));
+    }
+
+    /// `AbstractEqual` of GitHub's runner: values of different types compare as numbers.
+    #[test]
+    fn values_of_different_types_compare_as_numbers() {
+        for (value, entry, equal) in [
+            ("1", "'1'", true),
+            ("'1'", "1", true),
+            ("1", "' 01.0 '", true),
+            ("16", "'0x10'", true),
+            ("8", "'0o10'", true),
+            ("1000", "'1e3'", true),
+            ("0", "''", true),
+            ("0", "'-0'", true),
+            ("1", "true", true),
+            ("true", "'1'", true),
+            ("true", "'true'", false),
+            ("false", "''", true),
+            ("~", "0", true),
+            ("~", "''", true),
+            ("~", "false", true),
+            ("~", "~", true),
+            ("~", "x", false),
+            ("1", "x", false),
+            ("1", "'1x'", false),
+            ("1", "Infinity", false),
+            ("'3.10'", "3.1", true),
+            ("'3.10'", "'3.1'", false),
+            ("é", "1", false),
+        ] {
+            // The second value keeps a job when the first is left out.
+            let found = matrix(&format!("        v: [{value}]\n        w: [k, l]\n        exclude:\n          - {{v: {entry}, w: k}}\n"));
+            assert_eq!(found.as_ref().map(Vec::len), Ok(if equal { 1 } else { 2 }), "{value} == {entry}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn text_outside_ascii_is_told_apart_unless_only_its_case_differs() {
+        for (a, b, equal) in [
+            ("é", "é", Some(true)),
+            ("éA", "éa", Some(true)),
+            ("é", "è", Some(false)),
+            ("é", "e", Some(false)),
+            ("é", "éé", Some(false)),
+            ("日本", "日光", Some(false)),
+            ("éa", "Éb", Some(false)),
+            ("é", "É", None),
+            // Pairs that not every system makes.
+            ("k", "\u{212a}", None),
+            ("s", "ſ", None),
+            ("i", "ı", None),
+            ("ß", "ẞ", None),
+            ("ϴ", "ϑ", None),
+        ] {
+            assert_eq!(equal_without_case(a, b), equal, "{a} {b}");
+            assert_eq!(equal_without_case(b, a), equal, "{b} {a}");
+        }
+    }
+
+    #[test]
+    fn numbers_are_printed_as_dotnets_g15_prints_them() {
+        for (text, printed) in [
+            ("3.10", "3.1"),
+            ("1e3", "1000"),
+            ("1.5E+2", "150"),
+            ("-12.50", "-12.5"),
+            (".5", "0.5"),
+            ("+5.", "5"),
+            ("0.0001", "0.0001"),
+            ("100e-6", "0.0001"),
+            ("0e999999999999999999999", "0"),
+            ("-0.0", "-0"),
+            ("123456789012345", "123456789012345"),
+            ("0.0001000000000000001", ""),
+            ("1.0000000000000000000", "1"),
+            ("1e14", "100000000000000"),
+            ("1e15", ""),
+            ("1e-5", ""),
+            ("1234567890.123456", ""),
+            ("1e99999999999999999999", ""),
+        ] {
+            let expected = if printed.is_empty() { Number::Unsure } else { Number::Is(printed.to_owned()) };
+            assert_eq!(number(text), expected, "{text}");
+            // A double says the same of its digits.
+            if !printed.is_empty() {
+                assert_eq!(text.parse::<f64>().expect("a number"), printed.parse::<f64>().expect("a number"), "{text}");
+            }
+        }
+        for text in ["", "-", ".", "e5", "1e", "1e+", "1.2.3", "1_000", "--1", "0x", "0o8", "18.x", "Infinity", "nan"] {
+            assert_eq!(number(text), Number::No, "{text}");
+        }
+    }
+
+    /// `JobNameBuilder` of GitHub's runner cuts a name of more than 100 UTF-16 units.
+    #[test]
+    fn a_long_default_name_is_cut_as_github_cuts_it() {
+        let named = |value: &str| matrix(&format!("        os: ['{value}']\n"));
+        assert_eq!(named(&"x".repeat(93)), names(&[&format!("test ({})", "x".repeat(93))]));
+        assert_eq!(named(&"x".repeat(94)), names(&[&format!("test ({}...", "x".repeat(91))]));
+        assert_eq!(named(&"x".repeat(5000)), names(&[&format!("test ({}...", "x".repeat(91))]));
+        // An accent is one unit, an emoji two; a cut between those two can't be written.
+        assert_eq!(named(&"é".repeat(94)), names(&[&format!("test ({}...", "é".repeat(91))]));
+        assert_eq!(named(&format!("x{}", "😀".repeat(50))), names(&[&format!("test (x{}...", "😀".repeat(45))]));
+        assert!(named(&"😀".repeat(50)).is_err_and(|e| e.contains("inside a character")));
+        // Values past the cut change nothing, and two jobs can come to one name.
+        assert_eq!(
+            matrix(&format!("        os: ['{}']\n        v: [1, 2]\n", "x".repeat(94))),
+            names(&[&format!("test ({}...", "x".repeat(91))])
+        );
+    }
+
+    /// The matrix of rustls: whatever `github.event_name` is, only the two systems it names can be left out.
+    const OPEN: &str = "        rust: [stable, beta]\n        os: [ubuntu, windows, macos]\n        exclude:\n          - os: windows\n            rust: beta\n          - os: ${{ github.event_name == 'merge_group' && 'windows' }}\n          - os: ${{ github.event_name == 'merge_group' && 'macos' }}\n";
+
+    #[test]
+    fn an_expression_in_exclude_leaves_open_only_the_jobs_it_can_match() {
+        let text = |matrix: &str, more: &str| {
+            format!("on: [pull_request, merge_group]\njobs:\n  test:\n{more}    strategy:\n      matrix:\n{matrix}    runs-on: x\n")
+        };
+        for (required, posted, unknown) in [
+            ("test (stable, ubuntu)", true, 0),
+            ("test (beta, ubuntu)", true, 0),
+            ("test (stable, windows)", false, 1),
+            ("test (beta, macos)", false, 1),
+            // Left out for sure, and never a job.
+            ("test (beta, windows)", false, 0),
+            ("test", false, 0),
+        ] {
+            let j = judged(&text(OPEN, ""), &[required], true);
+            assert_eq!((j.posted.contains(required), j.unknown.len()), (posted, unknown), "{required}: {:?}", j.unknown);
+            assert!(j.problems.is_empty() && j.unsure.is_empty(), "{:?} {:?}", j.problems, j.unsure);
+        }
+        // A name that a sure job posts as well is posted.
+        let same = judged(&text(OPEN, "    name: t ${{ matrix.rust }}\n"), &["t stable", "t beta"], true);
+        assert!(same.posted.len() == 2 && same.unknown.is_empty(), "{:?}", same.unknown);
+        // An include entry that fits only a job left open may be a job of its own.
+        let own = format!("{OPEN}        include:\n          - {{os: macos, more: 1}}\n          - {{os: ubuntu, more: 1}}\n");
+        for (required, unknown) in [("test (macos, 1)", 1), ("test (ubuntu, 1)", 0)] {
+            let j = judged(&text(&own, ""), &[required], true);
+            assert!(j.posted.is_empty() && j.unknown.len() == unknown, "{required}: {:?}", j.unknown);
+        }
+    }
+
+    #[test]
+    fn an_expression_in_exclude_is_what_its_text_can_be() {
+        for (expression, kept) in [
+            ("${{ a && 'x' }}", &["test (y)", "test (1)"][..]),
+            ("${{ a && b || 'x' }}", &[]),
+            ("${{ a && 'x' || 'y' }}", &["test (1)"]),
+            ("${{ (a || b) && c['&&'] && 'X' }}", &["test (y)", "test (1)"]),
+            ("${{ a && '1' }}", &["test (x)", "test (y)"]),
+            ("${{ a && 'it''s' }}", &["test (x)", "test (y)", "test (1)"]),
+            // Anything: another value than a text, or a text around the expression.
+            ("${{ a }}", &[]),
+            ("${{ a && b == 'x' }}", &[]),
+            ("${{ 'x' == 'y' }}", &[]),
+            ("${{ (a && 'x') }}", &[]),
+            ("${{ a) && 'x' }}", &[]),
+            ("a${{ a && 'x' }}", &[]),
+            ("${{ a }}${{ a && 'x' }}", &[]),
+        ] {
+            let found = matrix(&format!("        os: [x, y, 1, 0, '', ~]\n        exclude:\n          - os: \"{expression}\"\n"));
+            if kept.is_empty() {
+                assert!(found.as_ref().is_err_and(|e| e.contains("may leave out each job")), "{expression}: {found:?}");
+            } else {
+                // `0`, the empty text and null equal a falsy value, so they are open too.
+                assert_eq!(found, names(kept), "{expression}");
+            }
+        }
+        // Another value of the entry that doesn't fit settles it, whatever the expression is.
+        let found = matrix("        os: [x, y]\n        v: [1, 2]\n        exclude:\n          - os: ${{ inputs.os }}\n            v: 2\n");
+        assert_eq!(found, names(&["test (x, 1)", "test (y, 1)"]));
+        // In a list, GitHub puts the items of one that is a list in its place, so nothing of the list is
+        // settled; one that can only be a text moves nothing.
+        let lists = "        a: [[p, q, b], [x]]\n        exclude:\n          - a: ";
+        let found = matrix(&format!("{lists}[\"${{{{ fromJSON(vars.SKIP) }}}}\", b]\n"));
+        assert!(found.as_ref().is_err_and(|e| e.contains("may leave out each job")), "{found:?}");
+        assert_eq!(matrix(&format!("{lists}[\"${{{{ c && 'p' }}}}\", b]\n")), names(&["test (p, q, b)", "test (x)"]));
+        // In an include entry, in a key, or for a whole entry or list it isn't read.
+        for rest in [
+            "include:\n          - os: ${{ a && 'x' }}",
+            "exclude:\n          - ${{ a }}",
+            "exclude: ${{ a }}",
+            "exclude:\n          - ${{ a }}: x",
+        ] {
+            let found = matrix(&format!("        os: [x, y]\n        {rest}\n"));
+            assert!(found.as_ref().is_err_and(|e| e.contains("expression")), "{rest}: {found:?}");
+        }
+    }
+
+    /// A job left open is never told to be lenient, and never hides that it may be.
+    #[test]
+    fn continue_on_error_of_a_job_left_open_is_not_told() {
+        let matrix = |ok: &str| {
+            format!(
+                "        os: [a, b]\n        exclude:\n          - os: ${{{{ github.event_name == 'push' && 'b' }}}}\n        include:\n          - {{os: a, ok: false}}\n          - {{os: b, ok: {ok}}}\n"
+            )
+        };
+        for (ok, unsure) in [("true", 1), ("false", 0)] {
+            let text = lenient(&matrix(ok), "${{ matrix.ok }}");
+            let j = judged(&text, &["test (a)"], true);
+            assert!(j.posted.contains("test (a)") && j.problems.is_empty() && j.unsure.is_empty(), "{:?} {:?}", j.problems, j.unsure);
+            // Both by one name, and as a job that another needs.
+            let one = lenient(
+                &matrix(ok).replace("os: [a, b]", "os: [a, b]\n        n: [t]").replace("ok: ", "n: t, ok: "),
+                "${{ matrix.ok }}\n    name: ${{ matrix.n }}",
+            );
+            let needed = format!("{text}  ci:\n    if: always()\n    needs: [test]\n    runs-on: x\n");
+            for (text, required) in [(&one, "t"), (&needed, "ci")] {
+                let j = judged(text, &[required], true);
+                assert!(j.posted.contains(required), "{required}");
+                assert_eq!((j.problems.len(), j.unsure.len()), (0, unsure), "{ok} {required}: {:?} {:?}", j.problems, j.unsure);
+            }
+        }
+        // A key of a mapping.
+        for (ok, problems) in [("false", 0), ("true", 1)] {
+            let j = judged(
+                &lenient(&format!("        job: [{{os: a, ok: {ok}}}]\n"), "${{ matrix.job.ok }}"),
+                &[&format!("test (a, {ok})")],
+                true,
+            );
+            assert_eq!((j.posted.len(), j.problems.len(), j.unsure.len()), (1, problems, 0), "{:?} {:?}", j.problems, j.unsure);
+        }
     }
 
     #[test]
@@ -1797,6 +2357,9 @@ jobs:
             .concat();
         let over = matrix(&format!("{wide}        include:\n{entries}"));
         assert!(over.as_ref().is_err_and(|e| e.contains("steps to expand")), "{over:?}");
+        // So are many values in one: 256 jobs named by 2,000 each.
+        let deep = format!("        a: [{}]\n        b: [[{}]]\n", values(256), values(2000));
+        assert!(matrix(&deep).is_err_and(|e| e.contains("steps to expand")));
     }
 
     #[test]
