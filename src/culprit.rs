@@ -62,7 +62,7 @@ pub(crate) fn first_failing<E>(merges: &[String], mut check: impl FnMut(&str) ->
 
 /// The culprit when nothing was rerun, and how it was told: the only merge there is, or the one
 /// that `added_by` names for the first of the failed `tests` it has an answer for. It is asked with
-/// the test's own name, without its modules.
+/// the test's own name, without its modules, and gives none when it can't tell.
 pub(crate) fn inferred(
     merges: &[String],
     tests: &[(String, String)],

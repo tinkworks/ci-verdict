@@ -1240,10 +1240,23 @@ pub(crate) fn jobs_touched(old: &str, new: &str) -> Option<BTreeSet<String>> {
 }
 
 /// What `explain` needs to judge one job of a workflow: why it cannot be rerun as written, if
-/// that is already clear from the job alone, and its job-level `env:` as written.
+/// that is already clear from the job alone, its job-level `env:` as written, and its steps.
+#[derive(Default)]
 pub(crate) struct JobInfo {
     pub(crate) blocked: Option<String>,
     pub(crate) env: Vec<(String, String)>,
+    pub(crate) steps: Vec<StepInfo>,
+    /// The keys of the workflow's own `env:` that the job doesn't set again.
+    pub(crate) outer: Vec<String>,
+}
+
+/// A step of a job.
+pub(crate) struct StepInfo {
+    /// What GitHub calls it: its `name:`, or else `Run ` and the first line of what it runs. `None` when that has an
+    /// expression or can't be read.
+    pub(crate) called: Option<String>,
+    /// Its own `env:` as written, or `None` when that can't be read, as one that is an expression.
+    pub(crate) env: Option<Vec<(String, String)>>,
 }
 
 /// Job `job` of the workflow `text` (`file` names it in refusals), or `None` when it has no such
@@ -1283,15 +1296,41 @@ pub(crate) fn job_info(file: &str, text: &str, job: &str) -> anyhow::Result<Opti
     } else {
         None
     };
+    let env = env_of(file, &fields, &format!("job {job}'s env"))?;
+    let steps = match field(&fields, "steps").map(plain) {
+        None | Some(Yaml::Value(Scalar::Null)) => Vec::new(),
+        Some(Yaml::Sequence(steps)) => steps.iter().map(|step| step_info(file, step)).collect(),
+        Some(_) => bail!("{file}: job {job}'s steps aren't a list, so they can't be read"),
+    };
+    let outer = match env_of(file, &top, "the workflow's env") {
+        Ok(outer) => outer.into_iter().map(|(key, _)| key).filter(|key| !env.iter().any(|(own, _)| own == key)).collect(),
+        Err(_) => vec!["an `env:` that can't be read".to_owned()],
+    };
+    Ok(Some(JobInfo { blocked, env, steps, outer }))
+}
+
+/// The `env:` of `fields`, each value as written.
+fn env_of(file: &str, fields: &[(&Yaml<'_>, &Yaml<'_>)], what: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let Some(node) = field(fields, "env").filter(|node| !is_null(node)) else {
+        return Ok(Vec::new());
+    };
     let mut env: Vec<(String, String)> = Vec::new();
-    if let Some(node) = field(&fields, "env").filter(|node| !is_null(node)) {
-        for (key_node, value) in entries_of(file, node, &format!("job {job}'s env"))? {
-            let key = key_text(file, key_node, &format!("job {job}'s env"))?;
-            let value = scalar_text(file, value, &format!("job {job}'s env {key}"))?.unwrap_or_default();
-            env.push((key, value));
-        }
+    for (key_node, value) in entries_of(file, node, what)? {
+        let key = key_text(file, key_node, what)?;
+        let value = scalar_text(file, value, &format!("{what} {key}"))?.unwrap_or_default();
+        env.push((key, value));
     }
-    Ok(Some(JobInfo { blocked, env }))
+    Ok(env)
+}
+
+/// What `explain` needs of the step `node`. What can't be read is left open.
+fn step_info(file: &str, node: &Yaml<'_>) -> StepInfo {
+    let Ok(fields) = entries_of(file, node, "a step") else {
+        return StepInfo { called: None, env: None };
+    };
+    let text = |key: &str| field(&fields, key).and_then(|node| scalar_text(file, node, key).ok().flatten()).filter(|text| !text.is_empty());
+    let run = || text("run").or_else(|| text("uses")).map(|text| format!("Run {}", text.trim_start().lines().next().unwrap_or_default()));
+    StepInfo { called: text("name").or_else(run).filter(|name| !name.contains("${{")), env: env_of(file, &fields, "a step's env").ok() }
 }
 
 /// Whether any scalar under `node` asks cargo for features, as the script's grep of the job did.
@@ -1541,6 +1580,40 @@ fn not_needed<'a>(
         }
     }
     advised
+}
+
+/// Each job of `vouching`, the jobs whose evidence can stand in for a check, that another job of the workflow needs and that has a
+/// `continue-on-error:` other than `false`. No `--outside` allows it, as `result` then can't tell that the job failed.
+pub(crate) fn vouching_problems(file: &str, text: &str, vouching: &BTreeSet<String>) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    if vouching.is_empty() {
+        return Ok(found);
+    }
+    let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
+    let Some(doc) = docs.first() else { return Ok(found) };
+    let Some(jobs) = field(&entries_of(file, doc, "the workflow")?, "jobs").filter(|jobs| !is_null(jobs)) else { return Ok(found) };
+    let (mut tolerating, mut needed) = (Vec::new(), BTreeSet::new());
+    for (id, job) in entries_of(file, jobs, "jobs")? {
+        let id = key_text(file, id, "a job id")?;
+        let fields = entries_of(file, job, &format!("job {id}"))?;
+        if let Some(needs) = field(&fields, "needs") {
+            needed.extend(name_list(file, needs, &format!("job {id}'s needs"), true)?);
+        }
+        if vouching.contains(&id)
+            && let Some(node) = field(&fields, "continue-on-error")
+        {
+            let shown = scalar_text(file, node, &format!("job {id}'s continue-on-error"))?.unwrap_or_else(|| "(empty)".to_owned());
+            if shown.trim() != "false" {
+                tolerating.push((id, shown));
+            }
+        }
+    }
+    for (id, shown) in tolerating.into_iter().filter(|(id, _)| needed.contains(id)) {
+        found.push(format!(
+            "{file}: job {id} is in the config's satisfied_by and has continue-on-error: {shown}: when it fails, its result can still be success, so its evidence would count. Take that out: --outside doesn't allow it"
+        ));
+    }
+    Ok(found)
 }
 
 /// The `continue-on-error:` of `job` as written, if it has one.
