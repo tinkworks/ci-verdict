@@ -1364,22 +1364,18 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
     let pr_url = format!("{base_url}/{}/actions/runs/{pr_run_id}", args.repo);
     let pr_jobs = fetch::run_jobs(&args.repo, pr_run_id).with_context(|| format!("can't read the jobs of run {pr_run_id}"))?;
     for job in &failed {
-        match pr_jobs.iter().find(|candidate| candidate.name == job.name) {
-            None => report.push_str(&format!(
-                "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` (absent): the change skipped it.\n",
+        let ended =
+            pr_jobs.iter().find(|candidate| candidate.name == job.name).map_or("absent", |ran| ran.conclusion.as_deref().unwrap_or("null"));
+        match ended {
+            "success" => {}
+            "absent" | "skipped" | "null" => report.push_str(&format!(
+                "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` ({ended}): the change skipped it.\n",
                 job.name
             )),
-            Some(ran) => match ran.conclusion.as_deref() {
-                Some("success") => {}
-                Some(other) => report.push_str(&format!(
-                    "- #{pr_number}'s own run of `{}` ended {other}, and it merged anyway ([{pr_run_id}]({pr_url})).\n",
-                    job.name
-                )),
-                None => report.push_str(&format!(
-                    "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` (null): the change skipped it.\n",
-                    job.name
-                )),
-            },
+            _ => report.push_str(&format!(
+                "- #{pr_number}'s own run of `{}` ended {ended}, and it merged anyway ([{pr_run_id}]({pr_url})).\n",
+                job.name
+            )),
         }
     }
     // The pull request's run tested it on main as main was when the run started.
