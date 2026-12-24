@@ -194,10 +194,46 @@ ci-verdict result --plan plan.json --needs needs.json >> "$GITHUB_STEP_SUMMARY"
 ```
 
 `needs.json` is GitHub's `${{ toJSON(needs) }}`. Job ids must match the check names. A check that was planned but
-skipped is red, so a typo in a job's condition can't pass as green. A job the plan doesn't name was never asked for: it is
+skipped is red, so a typo in a job's condition can't pass as green, unless evidence stands in for it (below). A job the plan doesn't name was never asked for: it is
 green when it succeeded or was skipped, such as a bookkeeping job, or one with an `if:` of its own. Whatever the plan says, a
 job that failed or was cancelled is red, and so is one with an empty result or one GitHub doesn't name; an entry of `needs`
 with no `result` at all, or not written as an object, is exit 2.
+
+A planned check that a trusted gate already ran, such as one that signs what it checked before the push, can be skipped if a
+job verified that. Name the job in the config:
+
+```toml
+[check.rust]
+paths = ["**/*.rs"]
+satisfied_by = ["attest"]        # the ids of jobs, none by default
+```
+
+The job says what it verified in its output `evidence`, and has to be in the `needs` of the job that runs `result`:
+
+```json
+{"commit":"<full id of the pull request's head>","checks":{"rust":"signer alice, tree key 3f9a"}}
+```
+
+`rust` is then green though it was planned and skipped, and the summary lists it apart, with the job and the text it gave. In every
+other case it stays red: the job isn't in `needs`, or its result there isn't `success`; the output is missing, can't be read, repeats a
+key, is for another commit or doesn't name the check; or the plan doesn't accept evidence for it. `gate` doesn't read evidence.
+
+- **The commit is the pull request's newest one** (`github.event.pull_request.head.sha`), not the merge commit that GitHub checks out
+  (`$GITHUB_SHA`), as a gate can't have seen that before the push. So nothing has checked the merge with a base that moved since: run
+  every check after the merge. `result` takes the commit from the file `$GITHUB_EVENT_PATH` names, and there is no option for another.
+- **Only `pull_request` runs accept evidence.** In any other, and with `--all`, `--paths` or `--each`, the plan accepts none.
+- **A pull request that changes the config gets none accepted.** `plan` puts `satisfied_by` in its output only if the config is, byte
+  for byte, the one at `--base`, and `--base` is the pull request's base in GitHub's event or the first parent of the merge commit that is
+  checked out (`HEAD^1`). When that can't be told, it leaves it out, as it does for a config that is a link.
+- That is the base at the time of the run. If the pull request then gets another base, GitHub starts no new run unless the workflow's `types:`
+  has `edited`, so a green check from a base whose config accepts more stays on the commit.
+- **The job must not have a `continue-on-error:`.** With it, GitHub gives `success` in `needs` for a job that failed, `result` can't tell, and
+  evidence that the job set before it failed counts. `ci-verdict workflows` reports such a job.
+- **Set the output before any code of the pull request runs in that job**, the verifier's build included: such code could write the
+  output itself. ci-verdict doesn't verify the evidence and can't see who wrote it. Set it only once the verification has passed, as a job
+  also succeeds when there was nothing to verify, or when a step with `continue-on-error:` failed.
+- A pull request that changes the workflow can change what this job says, as it can any other job's result. Have the job give no evidence for
+  a change to the workflows or to the verifier.
 
 `gate` is the plan-less version of that check, the drop-in for the script a workflow's one required job runs instead:
 red if any job it needs failed or was cancelled, or if a `*_dispatch` ran no job at all (every job skipped — a
@@ -272,6 +308,9 @@ says it can't tell whether a failure would fail the run. An expression without t
 A job that the required job needs is judged for its `continue-on-error:` too, for all jobs of its matrix together: when it fails,
 GitHub gives `success` as its `needs.<job>.result`, so `gate` and any other step of the required job sees nothing. It is a problem, or
 exit 2, as above. Where that is meant, say so with `--outside <workflow>:<job>`, as for a job that isn't needed.
+
+If the config (`--config`, else `ci-verdict.toml`; without the file, none) names a job in a `satisfied_by`, and another job of its workflow
+needs it, any `continue-on-error:` of it but `false` is a problem, an expression too, and `--outside` doesn't allow it. A config that can't be read is exit 2.
 
 A `continue-on-error:` on a step of the job that posts the required check is no problem, as some steps are only advice: unless it is
 `false`, one line that starts with `ci-verdict workflows: not checked:` names the step, and the exit code stays the same. The steps of

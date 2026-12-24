@@ -5,6 +5,7 @@ mod blobs;
 mod compile;
 mod crates;
 mod culprit;
+mod evidence;
 mod explain;
 mod fetch;
 mod gate;
@@ -86,7 +87,8 @@ enum Cmd {
         #[arg(long, default_value = "ci-verdict.toml")]
         config: PathBuf,
     },
-    /// Compare the plan with what the jobs did, and print a summary.
+    /// Compare the plan with what the jobs did, and print a summary. On a pull request, a planned check that skipped is green
+    /// if a job that its `satisfied_by` names succeeded and gave evidence for exactly the pull request's head commit.
     Result {
         /// The output of `plan`, in a file.
         #[arg(long)]
@@ -149,6 +151,9 @@ changes no exit code.")]
         /// workflow that doesn't run there is no problem, and a line says that it wasn't checked.
         #[arg(long = "merge-queue")]
         merge_queue: bool,
+        /// The config whose `satisfied_by` names jobs that must not have a `continue-on-error:`. A missing file names none.
+        #[arg(long, default_value = "ci-verdict.toml")]
+        config: PathBuf,
     },
     /// Run an advisory check, and say whether it found some or couldn't run: `result=clean`, `result=advisories` or
     /// `result=broken`, on stdout and in the file `$GITHUB_OUTPUT` names.
@@ -305,6 +310,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             // Without a change to judge, no crate needs to be found, and they are anywhere.
             let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
             let workflow_readers = settings.workflow_readers.clone();
+            let evidence = settings.check.values().any(|check| !check.satisfied_by.is_empty());
             let kani_check = settings.check.iter().find(|(_, check)| check.kani).map(|(name, _)| name.clone());
             let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
@@ -386,19 +392,39 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     out.flush()?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                if scoped.is_empty() && !scoped_out.is_empty() { config.only_always(&only_scoped_out(&scoped_out)) } else { plan(&scoped) }
+                let mut plan = if scoped.is_empty() && !scoped_out.is_empty() {
+                    config.only_always(&only_scoped_out(&scoped_out))
+                } else {
+                    plan(&scoped)
+                };
+                // A pull request must not say itself what stands in for a check, so in doubt nothing does.
+                if let (Change::Commits(_, head), Some(base), Some(pr)) = (&change, &base, evidence::PullRequest::of_this_run())
+                    && evidence
+                    && !unsure
+                    && !changed.iter().any(is_own)
+                    && pr.left_config(&own, &text, base, head)
+                {
+                    config.accept_evidence(&mut plan);
+                }
+                plan
             };
             finish(&plan, &check)
         }
         Cmd::Kani { base, head, paths, all, event, config } => kani_cmd(base, head, paths, all, event, config),
         Cmd::Result { plan, needs } => {
             let plan: Plan = read_json(&plan)?;
-            let verdict = ci_verdict::judge(&plan, &read_json(&needs)?);
+            let text = std::fs::read_to_string(&needs).with_context(|| format!("read {}", needs.display()))?;
+            let jobs = serde_json::from_str(&text).with_context(|| format!("{}", needs.display()))?;
+            let given = evidence::given(&plan, &text).with_context(|| format!("{}", needs.display()))?;
+            let head = evidence::PullRequest::of_this_run().map(|pr| pr.head);
+            let verdict = ci_verdict::judge_with_evidence(&plan, &jobs, head.as_deref(), &given);
             print!("{}", verdict.summary);
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
-        Cmd::Workflows { dir, required, outside, merge_queue } => workflows(&dir, required, &outside, merge_queue),
+        Cmd::Workflows { dir, required, outside, merge_queue, config } => {
+            workflows(&dir, required, &outside, merge_queue, &evidence::vouching(&config)?)
+        }
         Cmd::Audit { report, command } => audit_cmd(report, &command),
         Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
@@ -436,7 +462,13 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
 /// run. Lines that start with `not checked:` come last and change no exit code: one for each step of a
 /// job with a required check that may fail without failing it and, without `merge_queue`, one that names
 /// the workflows that would never report in a queue.
-fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue: bool) -> anyhow::Result<ExitCode> {
+fn workflows(
+    dir: &Path,
+    required: Vec<String>,
+    outside: &[String],
+    merge_queue: bool,
+    vouching: &BTreeSet<String>,
+) -> anyhow::Result<ExitCode> {
     ensure!(required.iter().all(|name| !name.is_empty()), "--required: a name is empty");
     let by_default = required.is_empty();
     let required = if by_default { vec!["ci".to_owned()] } else { required };
@@ -469,7 +501,8 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
             Some(jobs) => jobs,
             None => &[],
         };
-        let judged = workflows::problems(file, &text, &required, jobs, merge_queue).with_context(|| format!("{}", path.display()))?;
+        let mut judged = workflows::problems(file, &text, &required, jobs, merge_queue).with_context(|| format!("{}", path.display()))?;
+        judged.problems.extend(workflows::vouching_problems(file, &text, vouching)?);
         for problem in judged.problems.iter().chain(&judged.unsure) {
             eprintln!("ci-verdict workflows: {}", escaped(problem));
         }

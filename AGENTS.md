@@ -17,7 +17,9 @@ Decides which CI checks a change needs, and whether they all passed.
   `src/plan.rs`, and `tests/library.rs` tries them.
 - `src/plan.rs`: the config and the plan for a list of changed paths, and for what the changed files contain
   (`contains`). No git.
-- `src/result.rs`: the plan against GitHub's `needs`, and the summary.
+- `src/result.rs`: the plan against GitHub's `needs`, and the summary, with which evidence stands in for a skipped check.
+- `src/evidence.rs`: the evidence in a job's outputs, the pull request's commits from GitHub's event file, and whether the
+  pull request left the config as it is.
 - `src/gate.rs`: the plan-less required check against GitHub's `needs` (the command's own, driven by `main.rs` with the inputs and the push range from `src/fetch.rs`).
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
 - `src/compile.rs`: the compile errors in a log (`-->` place, quoted names) and what blame and the patches say of them, as
@@ -41,7 +43,7 @@ Decides which CI checks a change needs, and whether they all passed.
 - `docs/public-repositories.md`: a trial of `plan`, `gate` and `workflows` on five public repositories.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an
-unknown path runs everything, a missing or skipped planned job is red. A change that makes any input run *less*
+unknown path runs everything, a missing or skipped planned job is red, unless its config accepts evidence for it. A change that makes any input run *less*
 needs a test that shows why it is safe.
 
 ## Rules
