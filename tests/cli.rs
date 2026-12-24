@@ -3737,6 +3737,19 @@ fn kani_finds_a_harness_by_an_import_or_a_comment() {
     assert_eq!(kani_run(&root, &["kani", "--base", "HEAD~3", "--head", "HEAD~2", "--event", "push"]).1, "kani=proved\n");
 }
 
+/// #90: an import from `kani` that is one of a group, on a line without `use`, in the checkout and read from git.
+#[test]
+fn kani_finds_a_harness_by_an_import_in_a_group() {
+    let root = kani_repo("kani_group", false);
+    commit(&root, &[("crates/proved/src/lib.rs", Some("use {\n    kani::{any, proof},\n    std::fmt,\n};\n#[proof]\nfn check() {}\n"))]);
+    commit(&root, &[("apps/none/src/main.rs", Some("#[macro_use]\nextern crate kani;\n#[proof]\nfn check() {}\n"))]);
+    commit(&root, &[("Cargo.lock", Some("lock\n"))]);
+    for head in ["HEAD", "HEAD^"] {
+        assert_eq!(kani_run(&root, &["kani", "--event", "workflow_dispatch", "--base", "HEAD", "--head", head]).1, "kani=proved none\n");
+    }
+    assert_eq!(kani_run(&root, &["kani", "--base", "HEAD~3", "--head", "HEAD~2", "--event", "push"]).1, "kani=proved\n");
+}
+
 /// #90: a link in the place of a crate is followed in the commit as in the checkout, and as its files change under another
 /// name, its harnesses run for every change.
 #[cfg(unix)]

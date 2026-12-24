@@ -99,12 +99,12 @@ crates in the checkout, or in the tree of `--head` when that isn't the checkout'
 `apps/` with a line under its `src/` that holds `cfg(` or `cfg_attr(` and later the word `kani` (`#[cfg(kani)]`,
 `#[cfg_attr(kani, kani::proof)]` and their nested forms), the attribute `kani::proof` or
 `kani::proof_for_contract` under any condition, or an import such as `use kani::{any, proof};` or
-`use kani as k;` — and runs the check for every one of them when a `paths` file changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
+`use kani as k;`, also as one of a group over several lines — and runs the check for every one of them when a `paths` file changed, and only for its own crate when a file under that crate's `src/` changed. With no harness crates it is
 `false`, unless everything runs. The library's `Config::plan`, which has no checkout, runs it whenever either rule could need it. `kani`
 covers no path beyond its `paths`, as `contains` does not.
 
-A harness that a macro from another crate makes can't be seen. Put a comment with `cfg(kani)` in the `src/` of the crate that
-calls it: a comment counts, too. So does a `.rs` file that is a Git LFS pointer, as its text isn't known. A crate's folder, or its
+A harness that a macro from another crate makes, or whose `proof` is imported from another crate than `kani`, can't be seen. Put a comment with `cfg(kani)` in the `src/` of the crate that
+has it: a comment counts, too. So does a `.rs` file that is a Git LFS pointer, as its text isn't known. A crate's folder, or its
 `src/`, can be a link. Its files then change under the name they have where the link leads, so if it has harnesses, they run for
 every change, but in `plan` not for an edit that is only to other jobs of the workflow. In the tree of `--head`, a submodule there, or a link to one, out of the repository or to nothing, is exit 2, and so
 are more than 100 links to folders. A link further down in `src/` isn't followed: mark such a crate with a comment, too, and add the files that the link leads to to the check's `paths`.

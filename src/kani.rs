@@ -26,9 +26,11 @@ impl Harnesses {
 /// Whether `line` marks a Kani harness. It does when it holds `cfg(` or `cfg_attr(` and later a word `kani`, as
 /// `grep -E 'cfg(_attr)?\(.*\bkani\b'` sees it, so `#[cfg(kani)]`, `#[cfg_attr(kani, kani::proof)]` and their nested
 /// forms count; when it holds the path `kani::proof` (also `kani::proof_for_contract`), whatever the condition around
-/// it; and when it imports from the crate or renames it, as `use kani::{any, proof};` and `use kani as k;` do, since a
-/// harness can then be written as `#[proof]` or `#[k::proof]`. A word character is a letter, a digit or `_`, so
-/// `kani_verifier` and `kant` are not one, and a comment counts like any other line: a line that may be a harness is one.
+/// it; and when it imports from the crate or renames it, as `use kani::{any, proof};`, `use kani as k;` and
+/// `extern crate kani;` do, since a harness can then be written as `#[proof]` or `#[k::proof]`. The `use` may be on an
+/// earlier line, so `kani::{`, `kani::*` and a line that ends an item with `kani as k` count without one. A word
+/// character is a letter, a digit or `_`, so `kani_verifier` and `kant` are not one, and a comment counts like any other
+/// line: a line that may be a harness is one.
 fn line_has_kani(line: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let starts_word = |i: usize| line[..i].chars().next_back().is_none_or(|c| !word(c));
@@ -40,8 +42,15 @@ fn line_has_kani(line: &str) -> bool {
     line.match_indices("kani").filter(|(i, _)| starts_word(*i) && ends_word(i + 4)).any(|(i, _)| {
         let rest = &line[i + 4..];
         let next = rest.trim_start();
-        let named = next.starts_with("::") || next.strip_prefix("as").is_some_and(|name| name.starts_with(char::is_whitespace));
-        opened.is_some_and(|start| start <= i) || rest.starts_with("::proof") || (named && import.is_some_and(|start| start < i))
+        let member = next.strip_prefix("::").map(str::trim_start);
+        let renamed = next.strip_prefix("as").filter(|name| name.starts_with(char::is_whitespace));
+        let named = member.is_some() || renamed.is_some() || next.starts_with(';');
+        // In a group, what follows the new name ends the item.
+        let item = renamed.map(|name| name.trim_start().trim_start_matches(word).trim_start());
+        opened.is_some_and(|start| start <= i)
+            || member.is_some_and(|name| name.starts_with("proof") || name.starts_with(['{', '*']))
+            || item.is_some_and(|end| end.is_empty() || end.starts_with([',', '}', ';']))
+            || (named && import.is_some_and(|start| start < i))
     })
 }
 
@@ -234,6 +243,15 @@ mod tests {
             "use kani as k;",
             "extern crate kani as k;",
             "pub(crate) use kani :: proof;",
+            // Lines of an import that began on an earlier one, `use {`.
+            "    kani::{any, proof},",
+            "    ::kani::*,",
+            "    std::fmt, kani :: {",
+            "    kani as k,",
+            "    kani as k}; // the end",
+            "    kani as k",
+            "#[macro_use] extern crate kani;",
+            "#[kani :: proof]",
         ] {
             assert!(line_has_kani(line), "{line}");
         }
@@ -252,7 +270,12 @@ mod tests {
             "kani_macros::proof",
             "// proved with kani, as the rest",
             "let x: u8 = kani::any();",
-            "kani as k",
+            "// kani as the rest",
+            "kani as k + 1",
+            "my_kani::{proof}",
+            "kani_macros::*,",
+            "let x = kani::any::<u8>() * 2;",
+            "// extern, not kani",
             "let reuse = kani::any();",
             "use_kani::proof",
             "use kani_macros::*;",
