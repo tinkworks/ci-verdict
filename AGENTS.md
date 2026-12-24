@@ -34,6 +34,7 @@ Decides which CI checks a change needs, and whether they all passed.
   `replay` table. It also holds `explain-issue`'s pure pieces: the sanitized report, the verdict marker, the red line,
   and which of a workflow's runs is the latest. `src/main.rs` drives it with `gh`, a clone and a work tree.
 - `src/main.rs`: commands; gets the changed paths from `git diff`, the merges from `git log`.
+- `docs/public-repositories.md`: a trial of `plan`, `gate` and `workflows` on five public repositories.
 
 This is the one tool where a check can disappear without anyone noticing. Every unknown leans the same way: an
 unknown path runs everything, a missing or skipped planned job is red. A change that makes any input run *less*
