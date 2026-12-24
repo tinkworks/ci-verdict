@@ -74,12 +74,12 @@ enum Tolerated {
     Yes,
 }
 
-/// Whether a job's failure turns a required check red, by the jobs of its workflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether a job's failure turns a required check red, the best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Covered {
-    /// Each check it posts is required, or a job that posts a required check needs it.
+    /// Each check it posts is required and posted by no other job, or a job that posts such a check needs it.
     Yes,
-    /// It may be, by a job whose checks only GitHub knows, written with the name of a required one.
+    /// That depends on a job whose checks the workflows don't settle.
     Unsure,
     No,
 }
@@ -109,17 +109,18 @@ enum Event<'a> {
 /// deliberately left out of a required job's `needs:`. It also says which required checks the
 /// workflow posts, and which of its jobs post a check whose name only GitHub knows. A workflow that
 /// doesn't run on `merge_group` is a problem only with `merge_queue`: the text can't say whether the
-/// repository has a queue. Without it, the answer says that this was left out.
-pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[String], merge_queue: bool) -> anyhow::Result<Judged> {
-    let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
-    if docs.len() != 1 {
-        bail!("{file}: can't be read as one workflow: it has {} YAML documents", docs.len());
-    }
-    let doc = &docs[0];
-    if doc.is_badvalue() {
-        bail!("{file}: can't be read as YAML: it is empty, or an alias to nothing");
-    }
-    let top = entries_of(file, doc, "the workflow")?;
+/// repository has a queue. Without it, the answer says that this was left out. `posters` counts the
+/// jobs of all workflows, this one too.
+pub(crate) fn problems(
+    file: &str,
+    text: &str,
+    required: &[String],
+    outside: &[String],
+    merge_queue: bool,
+    posters: &Posters,
+) -> anyhow::Result<Judged> {
+    let docs = one_workflow(file, text)?;
+    let top = entries_of(file, &docs[0], "the workflow")?;
 
     let (jobs, unknown) = jobs_of(file, text, &top, required)?;
     let mut required_names: Vec<&str> = Vec::new();
@@ -134,7 +135,7 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         jobs: &jobs,
         ids: jobs.iter().map(|job| job.id.as_str()).collect(),
         outside: outside.iter().map(String::as_str).collect(),
-        covered: covered(&jobs, &required_names),
+        covered: covered(&jobs, &required_names, posters),
     };
     // Which jobs need each job, with the needs that the lines so far ask for.
     let mut needed_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -209,6 +210,18 @@ pub(crate) fn problems(file: &str, text: &str, required: &[String], outside: &[S
         }
     }
     Ok(Judged { problems: found, posted, unknown, doubts, unsure, no_merge_group, lenient_steps })
+}
+
+/// `text` as the one document of a workflow.
+fn one_workflow<'a>(file: &str, text: &'a str) -> anyhow::Result<Vec<Yaml<'a>>> {
+    let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
+    if docs.len() != 1 {
+        bail!("{file}: can't be read as one workflow: it has {} YAML documents", docs.len());
+    }
+    if docs[0].is_badvalue() {
+        bail!("{file}: can't be read as YAML: it is empty, or an alias to nothing");
+    }
+    Ok(docs)
 }
 
 /// The jobs of the workflow `text`, whose fields are `top`, and each whose checks can't be told, or not all of the
@@ -291,34 +304,110 @@ fn doubt(file: &str, job: &Job<'_>, check: &str) -> String {
     )
 }
 
-/// Whether each of `jobs` turns one of the `required` checks red when it fails. What else is wrong with the job that posts
-/// the check, such as an `if:` that can skip it, is a problem of that job.
-fn covered(jobs: &[Job<'_>], required: &[&str]) -> Vec<Covered> {
-    let required: BTreeSet<&str> = required.iter().copied().collect();
-    let mut posts: BTreeMap<&str, usize> = BTreeMap::new();
-    for name in jobs.iter().flat_map(|job| &job.every) {
-        *posts.entry(name).or_default() += 1;
+/// How many jobs of all workflows post each required check: a job counts as turning one red only when no other posts it.
+#[derive(Debug, Default)]
+pub(crate) struct Posters(BTreeMap<String, Count>);
+
+#[derive(Debug, Default)]
+struct Count {
+    surely: usize,
+    maybe: usize,
+}
+
+/// Adds the jobs of the workflow `text` to `posters`, for each of the `required` checks.
+pub(crate) fn add_posters(file: &str, text: &str, required: &[String], posters: &mut Posters) -> anyhow::Result<()> {
+    let docs = one_workflow(file, text)?;
+    let (jobs, _) = jobs_of(file, text, &entries_of(file, &docs[0], "the workflow")?, required)?;
+    for job in &jobs {
+        let skippable = job.checks.as_ref().is_some_and(|checks| !checks.contains(&job.check)) && can_skip(file, job)?;
+        for name in required.iter().collect::<BTreeSet<_>>() {
+            let count = posters.0.entry(name.clone()).or_default();
+            match &job.checks {
+                Some(checks) => {
+                    let times = job.every.iter().filter(|check| *check == name).count();
+                    *(if checks.contains(name) { &mut count.surely } else { &mut count.maybe }) += times;
+                    // When it is skipped, a matrix job posts its name unexpanded instead.
+                    count.maybe += usize::from(skippable && job.unexpanded.contains(name));
+                }
+                None => count.maybe += usize::from(may_post(job, name)),
+            }
+        }
     }
-    let is_required = |name: &String| required.contains(name.as_str());
+    Ok(())
+}
+
+/// Whether `job`, whose checks only GitHub knows, may post the check `name`, by what is written of its name.
+fn may_post(job: &Job<'_>, name: &str) -> bool {
+    if job.unexpanded.iter().any(|written| written == name) {
+        return true;
+    }
+    // What the name has around its expressions. Each of them can be anything.
+    let (mut pieces, mut rest) = (Vec::new(), job.check.as_str());
+    while let Some((before, after)) = rest.split_once("${{") {
+        pieces.push(before);
+        let Some((_, after)) = after.split_once("}}") else { return true };
+        rest = after;
+    }
+    let Some(first) = pieces.first().map(|first| first.trim_start()) else {
+        // A matrix puts its values after a name without an expression, and a called workflow the name of its job.
+        let after = if field(&job.fields, "uses").is_some() { " / " } else { " (" };
+        return name.strip_prefix(rest).is_some_and(|tail| tail.starts_with(after)) || cut(name, rest);
+    };
+    if cut(name, first) {
+        return true;
+    }
+    let Some(mut left) = name.strip_prefix(first) else { return false };
+    for piece in &pieces[1..] {
+        let Some((_, after)) = left.split_once(piece) else { return false };
+        left = after;
+    }
+    left.ends_with(rest.trim_end()) || (field(&job.fields, "uses").is_some() && left.contains(&format!("{rest} / ")))
+}
+
+/// Whether `name` is as long as GitHub lets a name be, so that it may be cut, and begins as `start` does.
+fn cut(name: &str, start: &str) -> bool {
+    name.encode_utf16().count() >= NAME_CHARS && name.chars().zip(start.chars().take(NAME_CHARS - 3)).all(|(a, b)| a == b)
+}
+
+/// Whether each of `jobs` turns one of the `required` checks red when it fails, with `posters` the jobs of all workflows.
+/// What else is wrong with the job that posts the check, such as an `if:` that can skip it, is a problem of that job.
+/// That a job looks at the results of what it needs is taken for granted.
+fn covered(jobs: &[Job<'_>], required: &[&str], posters: &Posters) -> Vec<Covered> {
+    // Of two jobs that post the same check, the text doesn't say which one counts.
+    let alone = |name: &String| match posters.0.get(name) {
+        _ if !required.contains(&name.as_str()) => Covered::No,
+        Some(count) if count.surely > 1 => Covered::No,
+        Some(count) if count.surely + count.maybe > 1 => Covered::Unsure,
+        _ => Covered::Yes,
+    };
     let (mut needed, mut maybe_needed): (BTreeSet<&str>, BTreeSet<&str>) = (BTreeSet::new(), BTreeSet::new());
     for job in jobs {
         let needs = job.needs.iter().map(String::as_str);
-        match &job.checks {
-            Some(checks) if checks.iter().any(is_required) => needed.extend(needs),
-            None if job.unexpanded.iter().any(is_required) => maybe_needed.extend(needs),
-            _ => {}
+        let sees = match &job.checks {
+            Some(checks) => checks.iter().map(alone).min().unwrap_or(Covered::No),
+            None if job.unexpanded.iter().any(|name| required.contains(&name.as_str())) => Covered::Unsure,
+            None => Covered::No,
+        };
+        match sees {
+            Covered::Yes => needed.extend(needs),
+            Covered::Unsure => maybe_needed.extend(needs),
+            Covered::No => {}
         }
     }
     let covered = |job: &Job<'_>| {
-        // Of two jobs that post the same check, the text doesn't say which one counts.
-        let own = !job.every.is_empty() && job.every.iter().all(|name| is_required(name) && posts.get(name.as_str()) == Some(&1));
-        if own || needed.contains(job.id.as_str()) {
+        let own = match &job.checks {
+            Some(_) => job.every.iter().map(alone).max().unwrap_or(Covered::No),
+            None if job.unexpanded.iter().any(|name| required.contains(&name.as_str())) => Covered::Unsure,
+            None => Covered::No,
+        };
+        let by_need = if needed.contains(job.id.as_str()) {
             Covered::Yes
-        } else if maybe_needed.contains(job.id.as_str()) || (job.checks.is_none() && job.unexpanded.iter().any(is_required)) {
+        } else if maybe_needed.contains(job.id.as_str()) {
             Covered::Unsure
         } else {
             Covered::No
-        }
+        };
+        own.min(by_need)
     };
     jobs.iter().map(covered).collect()
 }
@@ -1558,7 +1647,7 @@ fn not_needed<'a>(
             Covered::Yes => {}
             Covered::Unsure => {
                 let line = format!(
-                    "{file}: can't tell whether a failure of job {} turns a required check red: only a job whose checks can't be read here might do that",
+                    "{file}: can't tell whether a failure of job {} turns a required check red: that depends on which checks another job posts, which the workflows don't settle",
                     other.id
                 );
                 if !unsure.contains(&line) {
@@ -1878,6 +1967,13 @@ fn always(cond: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// [`super::problems`] for a workflow that is the only one.
+    fn problems(file: &str, text: &str, required: &[String], outside: &[String], merge_queue: bool) -> anyhow::Result<Judged> {
+        let mut posters = Posters::default();
+        add_posters(file, text, required, &mut posters)?;
+        super::problems(file, text, required, outside, merge_queue, &posters)
+    }
+
     fn check(text: &str) -> Vec<String> {
         problems("w.yml", text, &["ci".to_owned()], &[], true).expect("a workflow that can be read").problems
     }
@@ -1993,6 +2089,37 @@ mod tests {
         }
         // The number of acyclic graphs on four nodes.
         assert!(workflows == 543 && refused > 0, "{workflows}, {refused}");
+    }
+
+    /// A job whose checks aren't known counts against a required check only when what is written of its name allows it.
+    #[test]
+    fn a_job_may_post_only_what_its_name_allows() {
+        let long = format!("t {}...", "x".repeat(95));
+        let matrix = "\n    strategy:\n      matrix: ${{ fromJSON(vars.M) }}\n    runs-on: x";
+        let called = "\n    uses: o/r/.github/workflows/w.yml@v1";
+        for (name, kind, check, want) in [
+            ("${{ matrix.n }}", matrix, "fmt", true),
+            ("a ${{ matrix.n }} b", matrix, "a x b", true),
+            ("a ${{ matrix.n }} b", matrix, "a x", false),
+            ("a ${{ matrix.n }}/${{ matrix.o }} b", matrix, "a x/y b", true),
+            ("a ${{ matrix.n }}/${{ matrix.o }} b", matrix, "a x y b", false),
+            ("t", matrix, "t", true),
+            ("t", matrix, "t (1)", true),
+            ("t", matrix, "tt", false),
+            ("t", matrix, long.as_str(), true),
+            ("t ${{ matrix.n }} b", matrix, long.as_str(), true),
+            ("u ${{ matrix.n }} b", matrix, long.as_str(), false),
+            ("t", called, "t / fmt", true),
+            ("t", called, "t (1)", false),
+            ("${{ matrix.n }} c", called, "x c / fmt", true),
+            ("${{ matrix.n }} c", called, "x / fmt", false),
+        ] {
+            let text = format!("on: pull_request\njobs:\n  j:\n    name: {name}{kind}\n");
+            let mut posters = Posters::default();
+            add_posters("w.yml", &text, &[check.to_owned()], &mut posters).expect("read");
+            let count = &posters.0[check];
+            assert_eq!((count.surely, count.maybe), (0, usize::from(want)), "{name}{kind}: {check}");
+        }
     }
 
     /// #119: a job whose checks only GitHub knows was said to post the check it is written with the name of.

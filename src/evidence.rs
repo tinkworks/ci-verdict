@@ -50,10 +50,12 @@ impl PullRequest {
     }
 }
 
-/// The jobs whose evidence the checks of `config` accept. None without a config.
-pub(crate) fn vouching(config: &Path) -> anyhow::Result<BTreeSet<String>> {
+/// The jobs whose evidence the checks of `given` accept, or of `ci-verdict.toml` when no config is given. Only that one may be
+/// missing, and then there are none.
+pub(crate) fn vouching(given: Option<&Path>) -> anyhow::Result<BTreeSet<String>> {
+    let config = given.unwrap_or(Path::new("ci-verdict.toml"));
     let text = match std::fs::read_to_string(config) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) if given.is_none() && e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         text => text.with_context(|| format!("read {}", config.display()))?,
     };
     let settings = Settings::parse(&text).with_context(|| format!("{}", config.display()))?;

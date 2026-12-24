@@ -151,9 +151,10 @@ changes no exit code.")]
         /// workflow that doesn't run there is no problem, and a line says that it wasn't checked.
         #[arg(long = "merge-queue")]
         merge_queue: bool,
-        /// The config whose `satisfied_by` names jobs that must not have a `continue-on-error:`. A missing file names none.
-        #[arg(long, default_value = "ci-verdict.toml")]
-        config: PathBuf,
+        /// The config whose `satisfied_by` names jobs that must not have a `continue-on-error:`. Defaults to
+        /// `ci-verdict.toml`, and only that one may be missing: it then names none.
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     /// Run an advisory check, and say whether it found some or couldn't run: `result=clean`, `result=advisories` or
     /// `result=broken`, on stdout and in the file `$GITHUB_OUTPUT` names.
@@ -423,7 +424,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         }
         Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
         Cmd::Workflows { dir, required, outside, merge_queue, config } => {
-            workflows(&dir, required, &outside, merge_queue, &evidence::vouching(&config)?)
+            workflows(&dir, required, &outside, merge_queue, &evidence::vouching(config.as_deref())?)
         }
         Cmd::Audit { report, command } => audit_cmd(report, &command),
         Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
@@ -455,6 +456,22 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// Each workflow in `dir`, by name: its name, path and text. None at all is an error.
+fn workflow_files(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf, String)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let path = entry.path();
+        if matches!(path.extension().and_then(|ext| ext.to_str()), Some("yml" | "yaml")) {
+            let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            files.push((entry.file_name().to_string_lossy().into_owned(), path, text));
+        }
+    }
+    files.sort();
+    ensure!(!files.is_empty(), "{}: no workflows (.yml or .yaml) in it", dir.display());
+    Ok(files)
+}
+
 /// `workflows`: one line per problem on stderr and exit 1, nothing and exit 0. A directory or
 /// workflow that can't be read or parsed is an error (exit 2), never a pass, and so is a required
 /// check that no job of them posts by its name: one line each, saying whether a job whose check
@@ -480,29 +497,25 @@ fn workflows(
             .with_context(|| format!("--outside {entry}: expected WORKFLOW:JOB"))?;
         by_file.entry(file.to_owned()).or_default().push(job.to_owned());
     }
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
-        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-        let path = entry.path();
-        if matches!(path.extension().and_then(|ext| ext.to_str()), Some("yml" | "yaml")) {
-            files.push((entry.file_name().to_string_lossy().into_owned(), path));
-        }
+    let files = workflow_files(dir)?;
+    // A job of another workflow can post the same check.
+    let mut posters = workflows::Posters::default();
+    for (file, path, text) in &files {
+        workflows::add_posters(file, text, &required, &mut posters).with_context(|| format!("{}", path.display()))?;
     }
-    files.sort();
-    ensure!(!files.is_empty(), "{}: no workflows (.yml or .yaml) in it", dir.display());
     let (mut red, mut unsure, mut seen) = (false, false, BTreeSet::new());
     let mut no_merge_group: Vec<&str> = Vec::new();
     let mut lenient_steps: Vec<String> = Vec::new();
     let (mut posted, mut unknown, mut doubts) = (BTreeSet::new(), Vec::new(), Vec::new());
-    for (file, path) in &files {
+    for (file, path, text) in &files {
         seen.insert(file.clone());
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let jobs: &[String] = match by_file.get(file) {
             Some(jobs) => jobs,
             None => &[],
         };
-        let mut judged = workflows::problems(file, &text, &required, jobs, merge_queue).with_context(|| format!("{}", path.display()))?;
-        judged.problems.extend(workflows::vouching_problems(file, &text, vouching)?);
+        let mut judged =
+            workflows::problems(file, text, &required, jobs, merge_queue, &posters).with_context(|| format!("{}", path.display()))?;
+        judged.problems.extend(workflows::vouching_problems(file, text, vouching)?);
         for problem in judged.problems.iter().chain(&judged.unsure) {
             eprintln!("ci-verdict workflows: {}", escaped(problem));
         }

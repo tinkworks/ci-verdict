@@ -2057,6 +2057,38 @@ fn workflows_does_not_ask_two_required_checks_to_need_each_other() {
     assert!(code == Some(1) && err.contains("job fmt posts the required check fmt but doesn't need clippy"), "{err}");
 }
 
+/// #118: a job counts as turning its check red only if no job of any workflow posts, or may post, that check too.
+#[test]
+fn workflows_names_a_job_whose_check_another_workflow_posts_too() {
+    let a = "on: [pull_request, merge_group]\njobs:\n  fmt:\n    runs-on: x\n  ci:\n    runs-on: x\n";
+    let other = |job: &str| format!("on: [pull_request, merge_group]\njobs:\n{job}");
+    let run = |a: &str, b: &str| {
+        let dir = workflows_dir("workflows_shared", &[("a.yml", a), ("b.yml", b)]);
+        ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "ci", "--required", "fmt"])
+    };
+    let line = "a.yml: job ci posts the required check ci but doesn't need fmt";
+    let (code, _, err) = run(a, &other("  fmt:\n    runs-on: x\n"));
+    assert!(code == Some(1) && err.contains(line), "{err}");
+    assert_eq!(run(a, &other("  lint:\n    runs-on: x\n")).0, Some(0));
+    // Nor does it see for another job that it needs.
+    let needing = "on: [pull_request, merge_group]\njobs:\n  test:\n    runs-on: x\n  fmt:\n    if: always()\n    needs: test\n    runs-on: x\n  ci:\n    runs-on: x\n";
+    assert_eq!(run(needing, &other("  lint:\n    runs-on: x\n")).0, Some(0));
+    let (code, _, err) = run(needing, &other("  fmt:\n    runs-on: x\n"));
+    assert!(code == Some(1) && err.contains("job ci posts the required check ci but doesn't need test"), "{err}");
+    // One that may post it, in another workflow or in this one: can't tell.
+    let maybe = |name: &str| format!("  x:\n    name: {name}\n    strategy:\n      matrix: ${{{{ fromJSON(vars.M) }}}}\n    runs-on: x\n");
+    let same = format!(
+        "{}  ci:\n    if: always()\n    needs: x\n    runs-on: x\n",
+        a.replace("  ci:\n    runs-on: x\n", &maybe("${{ matrix.n }}"))
+    );
+    for (a, b) in [(a, other(&maybe("${{ matrix.n }}"))), (same.as_str(), other("  lint:\n    runs-on: x\n"))] {
+        let (code, _, err) = run(a, &b);
+        assert!(code == Some(2) && err.contains("a.yml: can't tell whether a failure of job fmt turns a required check red"), "{err}");
+    }
+    // A name that can't be `fmt` leaves nothing open.
+    assert_eq!(run(a, &other(&maybe("test ${{ matrix.n }}"))).0, Some(0));
+}
+
 /// #123: the check GitHub posts for a skipped matrix job has spaces in its expression, also where the file has none.
 #[test]
 fn workflows_knows_a_skipped_matrix_job_by_the_name_github_posts() {

@@ -297,13 +297,19 @@ fn workflows_reports_a_job_with_evidence_that_may_fail() {
     for (tolerance, needs, args, want) in [
         ("", "attest", &[][..], 0),
         ("    continue-on-error: false\n", "attest", &[], 0),
-        // Nothing reads its result (the 1 is for the `if:` without `needs:`), and without a config nothing accepts its evidence.
+        // Nothing reads its result (the 1 is for the `if:` without `needs:`).
         (tolerant, "[]", &[], 1),
-        (tolerant, "attest", &["--config", "none.toml"], 0),
     ] {
         let (code, out) = run(tolerance, needs, args);
         assert!(code == Some(want) && !out.contains(says), "{tolerance} {needs}: {out}");
     }
     std::fs::write(pr.root.join("bad.toml"), "[check").expect("write");
     assert_eq!(run("", "attest", &["--config", "bad.toml"]).0, Some(2));
+    // A config that is asked for has to be there, also by the default's name. Without the option, nothing accepts evidence.
+    let (code, out) = run(tolerant, "attest", &["--config", "none.toml"]);
+    assert!(code == Some(2) && out.contains("none.toml"), "{out}");
+    std::fs::remove_file(pr.root.join("ci-verdict.toml")).expect("remove");
+    assert_eq!(run(tolerant, "attest", &["--config", "ci-verdict.toml"]).0, Some(2));
+    let (code, out) = run(tolerant, "attest", &[]);
+    assert!(code == Some(0) && !out.contains(says), "{out}");
 }
