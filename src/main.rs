@@ -491,7 +491,7 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
             )
         } else {
             format!(
-                "{}: can't tell whether a job of these workflows posts the required check {name}{default}: none does by that name, but the check names of these jobs aren't written in their workflows: {}",
+                "{}: can't tell whether a job of these workflows posts the required check {name}{default}: none surely does, but the workflows don't settle which checks these jobs post: {}",
                 dir.display(),
                 unknown.join(", ")
             )
