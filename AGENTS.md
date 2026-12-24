@@ -4,6 +4,8 @@ Decides which CI checks a change needs, and whether they all passed.
 
 ## Map
 
+- `src/audit.rs`: runs an advisory check and tells what it found from a check that couldn't run, by its exit code and the
+  verdict line that cargo-deny, `bun audit` or `npm audit` prints. `tests/audit.rs` runs it on made-up tools.
 - `src/blobs.rs`: the files of a commit from git's object store (`git cat-file --batch`), named by `git diff --raw` and
   `git ls-tree` as bytes, and where a link leads in it, for `contains` and the harness scan at `--head`.
 - `src/crates.rs`: the folders a crate builds from, read with `cargo metadata`.

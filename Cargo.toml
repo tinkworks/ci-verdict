@@ -1,7 +1,7 @@
 [package]
 name = "ci-verdict"
 description = "Decides which CI checks a change needs, and whether they all passed."
-version = "0.4.4"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "FSL-1.1-ALv2"
@@ -11,6 +11,11 @@ include = ["src/**", "README.md", "LICENSE-*"]
 [[bin]]
 name = "ci-verdict"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "audit"
+path = "tests/audit.rs"
 required-features = ["cli"]
 
 [[test]]

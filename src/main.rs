@@ -1,5 +1,6 @@
 //! Decides which CI checks a change needs, and whether they all passed.
 
+mod audit;
 mod blobs;
 mod compile;
 mod crates;
@@ -15,6 +16,7 @@ mod workflows;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -149,6 +151,19 @@ changes no exit code.")]
         /// workflow that doesn't run there is no problem, and a line says that it wasn't checked.
         #[arg(long = "merge-queue")]
         merge_queue: bool,
+    },
+    /// Run an advisory check, and say whether it found some or couldn't run: `result=clean`, `result=advisories` or
+    /// `result=broken`, on stdout and in the file `$GITHUB_OUTPUT` names.
+    #[command(after_help = "Exit codes: 0 clean: the command exited 0; 1 advisories: it failed and its output says it found \
+some, as cargo-deny, `bun audit` and `npm audit` do; 2 broken: it failed without saying so (a wrong flag, no network, a \
+crash), can't be started, or its output can't be written.")]
+    Audit {
+        /// Append the command's output to this file too. Defaults to `$REPORT`; without either there is none.
+        #[arg(long, value_name = "FILE")]
+        report: Option<PathBuf>,
+        /// The command and its arguments, e.g. `cargo deny --locked check advisories`. It is run as it is, without a shell.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
+        command: Vec<OsString>,
     },
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
@@ -405,6 +420,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         }
         Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
         Cmd::Workflows { dir, required, outside, merge_queue } => workflows(&dir, required, &outside, merge_queue),
+        Cmd::Audit { report, command } => audit_cmd(report, &command),
         Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
                 return fetch_main(&run, repo, branch, sha, workflow, github_url);
@@ -1965,6 +1981,36 @@ fn append_output(lines: &str) -> anyhow::Result<()> {
         out.and_then(|mut f| f.write_all(text.as_bytes())).with_context(|| format!("append to {}", Path::new(&file).display()))?;
     }
     Ok(())
+}
+
+/// `audit`: runs `command`, with its output on stdout and in the report, then the `result=` line and, when nothing is known
+/// about the dependencies, an `::error` line that says why. The result is written for a report that can't be opened too: a
+/// later job that reads it must not take that for a clean one.
+fn audit_cmd(report: Option<PathBuf>, command: &[OsString]) -> anyhow::Result<ExitCode> {
+    let line = command.iter().map(|arg| escaped(&arg.to_string_lossy())).collect::<Vec<_>>().join(" ");
+    let report = report.or_else(|| std::env::var_os("REPORT").map(PathBuf::from)).filter(|path| !path.as_os_str().is_empty());
+    let opened = report.map(|path| {
+        let file = std::fs::OpenOptions::new().append(true).create(true).open(&path);
+        file.and_then(|mut file| writeln!(file, "+ {line}").map(|()| file)).map_err(|e| format!("append to {}: {e}", path.display()))
+    });
+    let mut out = std::io::stdout();
+    let audit = match opened.transpose() {
+        Err(why) => audit::Audit { outcome: audit::Outcome::Broken, why },
+        Ok(mut file) => {
+            // What is lost here is lost for the command's output too, which says so.
+            let _ = writeln!(out, "+ {line}");
+            let mut copies: Vec<&mut dyn Write> = vec![&mut out];
+            copies.extend(file.as_mut().map(|file| file as &mut dyn Write));
+            audit::run(command, &mut copies)
+        }
+    };
+    let result = format!("result={}\n", audit.outcome.word());
+    append_output(&result)?;
+    out.write_all(result.as_bytes()).context("write to stdout")?;
+    if audit.outcome == audit::Outcome::Broken {
+        writeln!(out, "::error title=audit::{}", audit::message(&format!("{}: {line}", audit.why))).context("write to stdout")?;
+    }
+    Ok(ExitCode::from(audit.outcome.code()))
 }
 
 /// `kani`: the harness crates the event runs, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`.
