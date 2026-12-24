@@ -607,7 +607,9 @@ fn matrix_value(node: &Yaml<'_>, what: &str, open: bool, depth: usize) -> Result
     }
     match node {
         Yaml::Sequence(items) => {
-            items.iter().map(|item| matrix_value(item, what, open, depth + 1)).collect::<Result<_, _>>().map(Value::List)
+            let items = items.iter().map(|item| matrix_value(item, what, open, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+            // GitHub puts the items of an expression that is a list in its place, which moves those after it.
+            Ok(if items.contains(&Value::Unknown(None)) { Value::Unknown(None) } else { Value::List(items) })
         }
         Yaml::Mapping(_) => {
             let mut entries = Entries::default();
@@ -2278,6 +2280,12 @@ jobs:
         // Another value of the entry that doesn't fit settles it, whatever the expression is.
         let found = matrix("        os: [x, y]\n        v: [1, 2]\n        exclude:\n          - os: ${{ inputs.os }}\n            v: 2\n");
         assert_eq!(found, names(&["test (x, 1)", "test (y, 1)"]));
+        // In a list, GitHub puts the items of one that is a list in its place, so nothing of the list is
+        // settled; one that can only be a text moves nothing.
+        let lists = "        a: [[p, q, b], [x]]\n        exclude:\n          - a: ";
+        let found = matrix(&format!("{lists}[\"${{{{ fromJSON(vars.SKIP) }}}}\", b]\n"));
+        assert!(found.as_ref().is_err_and(|e| e.contains("may leave out each job")), "{found:?}");
+        assert_eq!(matrix(&format!("{lists}[\"${{{{ c && 'p' }}}}\", b]\n")), names(&["test (p, q, b)", "test (x)"]));
         // In an include entry, in a key, or for a whole entry or list it isn't read.
         for rest in [
             "include:\n          - os: ${{ a && 'x' }}",

@@ -256,8 +256,9 @@ name of more than 100 characters is cut to 97 and `...`. Numbers are named as Gi
 so `0x10` is `16` and `3.10` is `3.1`. `${{ matrix.job.os }}` is the value of `os` in the mapping `job`.
 
 An expression in an `exclude` entry leaves open only the jobs it can match. `${{ <condition> && 'macos-latest' }}` is that text or
-a false value, so the job for `ubuntu-latest` is always made, and any other expression can be anything. A required check that only
-such an open job posts is exit 2.
+a false value, so the job for `ubuntu-latest` is always made, and any other expression can be anything. In a list
+(`a: ["${{ fromJSON(vars.SKIP) }}", b]`) such an expression leaves the whole list open, as GitHub puts the items of one that is a list
+in its place, which moves those after it. A required check that only such an open job posts is exit 2.
 
 GitHub skips a job before it expands the job's matrix, and then posts one skipped check, by the
 job's `name:` as written (`${{ matrix.os }} / test`) or its id. So a matrix job that can be skipped, by its `if:`
