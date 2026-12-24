@@ -105,10 +105,7 @@ pub(crate) fn replay_env(
     let mut envs = Vec::new();
     for (key, value) in &info.env {
         if entry.copy.contains(key) {
-            // The key goes into the rerun command as `export KEY=…`: only a name a shell can export.
-            let exportable = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            if !exportable {
+            if !exportable(key) {
                 return Err(format!("its {key} is not a name a shell can export"));
             }
             if value.contains("${{") {
@@ -117,6 +114,48 @@ pub(crate) fn replay_env(
             envs.push((key.clone(), value.clone()));
         } else if !entry.ignore.contains(key) {
             return Err(format!("it sets {key}, which explain-red doesn't know"));
+        }
+    }
+    Ok(envs)
+}
+
+/// Whether `key` can go into a rerun command as `export KEY=…`: only a name a shell can export.
+fn exportable(key: &str) -> bool {
+    key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The environment to rerun the failed step `step` with: `envs`, what [`replay_env`] gives for its job, with the step's own
+/// `env:` over it. A plain literal of the step is taken as it is, and an expression only the `ignore` of its `replay` entry
+/// can leave out. The error is the reason the job is inferred instead: rerun without a variable it had, a step that passes
+/// says nothing.
+pub(crate) fn step_env(
+    mut envs: Vec<(String, String)>,
+    step: &str,
+    info: Option<&JobInfo>,
+    entry: Option<&ReplaySettings>,
+) -> Result<Vec<(String, String)>, String> {
+    let steps = info.map_or(&[][..], |info| &info.steps);
+    let mut called = steps.iter().filter(|one| one.called.as_deref() == Some(step));
+    let own = match called.next() {
+        Some(first) if called.all(|other| other.env == first.env) => &first.env,
+        Some(_) => return Err(format!("two of its steps are called '{step}' and set different variables")),
+        // Whichever it was, it set none.
+        None if steps.iter().all(|one| one.env.as_ref().is_some_and(Vec::is_empty)) => return Ok(envs),
+        None => return Err("which of its steps failed can't be told from the workflow, and one of them sets variables of its own".into()),
+    };
+    let Some(own) = own else {
+        return Err(format!("the env: of its step '{step}' can't be read"));
+    };
+    for (key, value) in own {
+        envs.retain(|(held, _)| held != key);
+        if value.contains("${{") {
+            if !entry.is_some_and(|entry| entry.ignore.contains(key)) {
+                return Err(format!("its step '{step}' sets {key} to an expression, so its environment isn't known"));
+            }
+        } else if exportable(key) {
+            envs.push((key.clone(), value.clone()));
+        } else {
+            return Err(format!("{key}, which its step '{step}' sets, is not a name a shell can export"));
         }
     }
     Ok(envs)
@@ -284,6 +323,7 @@ pub(crate) fn pick_latest<F: Fn(&LatestRun) -> bool>(events: &[Vec<LatestRun>], 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflows::StepInfo;
 
     #[test]
     fn the_host_is_in_the_name_or_the_labels() {
@@ -380,28 +420,65 @@ mod tests {
                 ("EVENT".into(), "push".into()),
                 ("RELEASE".into(), "${{ steps.x.outputs.y }}".into()),
             ],
+            ..JobInfo::default()
         };
         assert_eq!(replay_env("ci", "ci.yml", "test", Some(&info), Some(&entry)), Ok(vec![("PBT_SEED".to_owned(), "42".to_owned())]));
         assert_eq!(export_prefix(&[("PBT_SEED".into(), "a b".into())]), "export PBT_SEED='a b'; ");
-        let unknown = JobInfo { blocked: None, env: vec![("SECRET".into(), "x".into())] };
+        let unknown = JobInfo { blocked: None, env: vec![("SECRET".into(), "x".into())], ..JobInfo::default() };
         assert_eq!(
             replay_env("ci", "ci.yml", "test", Some(&unknown), Some(&entry)),
             Err("it sets SECRET, which explain-red doesn't know".into())
         );
-        let expr = JobInfo { blocked: None, env: vec![("PBT_SEED".into(), "${{ github.sha }}".into())] };
+        let expr = JobInfo { blocked: None, env: vec![("PBT_SEED".into(), "${{ github.sha }}".into())], ..JobInfo::default() };
         assert_eq!(replay_env("ci", "ci.yml", "test", Some(&expr), Some(&entry)), Err("its PBT_SEED is an expression".into()));
         assert_eq!(replay_env("ci", "ci.yml", "test (windows)", None, None), Err("explain-red doesn't rerun ci/test (windows)".into()));
         assert_eq!(replay_env("ci", "ci.yml", "test", None, Some(&entry)), Err("no job test in ci.yml".into()));
-        let bad_name = JobInfo { blocked: None, env: vec![("BAD-NAME".into(), "x".into())] };
+        let bad_name = JobInfo { blocked: None, env: vec![("BAD-NAME".into(), "x".into())], ..JobInfo::default() };
         let entry_bad = ReplaySettings { job: "ci/test".into(), copy: vec!["BAD-NAME".into()], ignore: Vec::new() };
         assert_eq!(
             replay_env("ci", "ci.yml", "test", Some(&bad_name), Some(&entry_bad)),
             Err("its BAD-NAME is not a name a shell can export".into())
         );
-        let blocked = JobInfo { blocked: Some("it builds with features".into()), env: Vec::new() };
+        let blocked = JobInfo { blocked: Some("it builds with features".into()), env: Vec::new(), ..JobInfo::default() };
         assert_eq!(replay_env("ci", "ci.yml", "test", Some(&blocked), Some(&entry)), Err("it builds with features".into()));
         // No entry wins over a blocked job, as in the script.
         assert_eq!(replay_env("ci", "ci.yml", "integration", Some(&blocked), None), Err("explain-red doesn't rerun ci/integration".into()));
+    }
+
+    /// #122: a step was rerun without its own `env:`, passed, and the failure was called flaky.
+    #[test]
+    fn a_steps_own_env_is_used_or_the_reason_it_is_inferred() {
+        let entry = ReplaySettings { job: "ci/test".into(), copy: vec![], ignore: vec!["EVENT".into()] };
+        let pairs = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<Vec<_>>();
+        let step = |called: Option<&str>, env: Option<&[(&str, &str)]>| StepInfo { called: called.map(str::to_owned), env: env.map(pairs) };
+        let job = pairs(&[("MODE", "job"), ("EVENT", "job"), ("SEED", "1")]);
+        let run =
+            |steps: Vec<StepInfo>| step_env(job.clone(), "Run scripts/a.sh", Some(&JobInfo { steps, ..JobInfo::default() }), Some(&entry));
+        let name = Some("Run scripts/a.sh");
+        // The step's value wins over the job's, and another step's says nothing.
+        let other = || step(Some("other"), Some(&[("X", "${{ github.sha }}")]));
+        assert_eq!(
+            run(vec![other(), step(name, Some(&[("MODE", "strict")]))]),
+            Ok(pairs(&[("EVENT", "job"), ("SEED", "1"), ("MODE", "strict")]))
+        );
+        assert_eq!(run(vec![other(), step(name, Some(&[]))]), Ok(job.clone()));
+        // An ignored expression leaves out the job's value too.
+        assert_eq!(run(vec![step(name, Some(&[("EVENT", "${{ github.event_name }}")]))]), Ok(pairs(&[("MODE", "job"), ("SEED", "1")])));
+        for (steps, why) in [
+            (vec![step(name, Some(&[("MODE", "a ${{ github.sha }}")]))], "sets MODE to an expression, so its environment isn't known"),
+            (vec![step(name, Some(&[("BAD-NAME", "x")]))], "is not a name a shell can export"),
+            (vec![step(name, None)], "can't be read"),
+            (vec![step(name, Some(&[])), step(name, Some(&[("A", "1")]))], "two of its steps"),
+            (vec![step(None, Some(&[("A", "1")]))], "can't be told"),
+            (vec![step(None, None)], "can't be told"),
+            (vec![other()], "can't be told"),
+        ] {
+            let err = run(steps).expect_err(why);
+            assert!(err.contains(why), "{err}");
+        }
+        // Where no step sets any, it doesn't matter which one failed.
+        assert_eq!(run(vec![step(None, Some(&[])), step(Some("other"), Some(&[]))]), Ok(job.clone()));
+        assert_eq!(run(vec![]), Ok(job.clone()));
     }
 
     #[test]

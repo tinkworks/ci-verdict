@@ -487,7 +487,7 @@ it; `--work-tree PATH` uses and keeps a checkout there instead). `--check-cmd CM
 command for every rerun job. The checks run with `GH_TOKEN` and `GITHUB_TOKEN` removed. Any other job — another host
 (`--host` says which this machine is), services, a container, a matrix, `--features`, an environment the config doesn't
 account for, or no command known — is inferred from the history instead: the one merge in the range, or the one that
-added a failed test, with `gh workflow run <workflow> -f job=<job> -f ref=<sha>` to confirm.
+added a failed test (when no function of its name was there before and only one merge added one), with `gh workflow run <workflow> -f job=<job> -f ref=<sha>` to confirm.
 
 Which jobs may be rerun is the config's `replay` table, one entry per `<workflow-file-stem>/<job-id>`:
 
@@ -500,6 +500,11 @@ ignore = ['EVENT', 'RELEASE'] # job-level env: keys the rerun may leave out
 
 An entry with an empty or repeated `job` is a malformed config. `--config` defaults to `ci-verdict.toml`; a missing file
 means an empty table, so every job is inferred. `plan` ignores the table.
+
+The failed step's own `env:` needs no entry: a plain literal goes into the rerun, over the job's value. If one is an expression that
+`ignore` doesn't name, or which step failed can't be told and one of them has an `env:`, the job is inferred, as a step that passes without
+its variables says nothing. The workflow's own top-level `env:` isn't passed on: a rerun that passes at the red commit names the keys it
+ran without.
 
 `explain-issue` keeps the one open issue that says main is red up to date. It is the write half of `explain`, run
 explicitly by the caller, through the authenticated `gh` (the token is inherited from the environment and never

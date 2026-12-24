@@ -2500,6 +2500,118 @@ fn explain_names_the_merge_and_every_verdict() {
     explain_reset(&world);
 }
 
+/// Commits `merges`, each a subject with its files, on the world's main, and makes `run` 1 red at the last of them, with the
+/// first as the last green commit and `job` as the one that failed. Gives their ids.
+#[cfg(unix)]
+fn explain_history(world: &ExplainWorld, merges: &[(&str, &[(&str, &str)])], job: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (subject, files) in merges {
+        for (path, text) in *files {
+            write(&world.root, path, text);
+        }
+        git(&world.root, &["add", "-A"]);
+        git(&world.root, &["commit", "-q", "--allow-empty", "-m", subject]);
+        ids.push(git_line(&world.root, &["rev-parse", "HEAD"]));
+    }
+    let server =
+        world.fake.parent().expect("tmp").join(format!("{}_server", world.root.file_name().expect("name").to_str().expect("name")));
+    git(&world.root, &["push", "-q", "--force", server.join("o/r").to_str().expect("path"), "main"]);
+    let (green, red) = (&ids[0], ids.last().expect("a merge"));
+    let run = format!(
+        r#"{{"name":"CI","workflow_id":7,"head_sha":"{red}","created_at":"2026-12-06T02:00:00Z","event":"push","head_branch":"main","head_repository":{{"full_name":"o/r"}},"path":".github/workflows/ci.yml"}}"#
+    );
+    std::fs::write(world.fake.join("run.json"), run).expect("write");
+    let greens = format!(r#"{{"workflow_runs":[{{"id":100,"head_sha":"{green}","created_at":"2026-12-06T01:00:00Z"}}]}}"#);
+    std::fs::write(world.fake.join("greens.json"), greens).expect("write");
+    std::fs::write(world.fake.join("jobs-1.json"), format!(r#"{{"jobs":[{job}]}}"#)).expect("write");
+    ids
+}
+
+/// #121: the merge that added `adds_twice` was blamed for `adds`, which a later one added.
+#[cfg(unix)]
+#[test]
+fn explain_blames_the_merge_that_added_the_test_and_not_one_whose_name_only_starts_so() {
+    let world = explain_world("explain_prefix");
+    let job = r#"{"id":11,"name":"test (windows)","conclusion":"failure","labels":["windows-latest"],"steps":[]}"#;
+    std::fs::write(world.fake.join("log-11"), "        FAIL [   0.010s] (1/1) demo adds\n").expect("write");
+    let twice = "#[test]\nfn adds_twice() {}\n";
+    let both = "#[test]\nfn adds_twice() {}\n#[test]\nfn adds() {}\n";
+    let one = "#[test]\nfn adds() {}\n";
+    let green = ("green", &[("tests/t.rs", "")][..]);
+    let ids = explain_history(
+        &world,
+        &[green, ("Add adds_twice (#1)", &[("tests/t.rs", twice)]), ("Add adds (#2)", &[("tests/t.rs", both)])],
+        job,
+    );
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(&format!("{} Add adds (#2) (added the failed test `adds`)", &ids[2][..7])), "{out}");
+    assert!(out.contains("The failed test `adds` is new in this merge."), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI culprit {} -->", ids[2])), "{out}");
+
+    // A merge that moves the test, or takes it out, didn't add it.
+    let moved = ("Move adds (#3)", &[("tests/t.rs", twice), ("tests/u.rs", one)][..]);
+    let ids = explain_history(&world, &[green, ("Add both (#2)", &[("tests/t.rs", both), ("tests/u.rs", "")]), moved], job);
+    let (_, out, _) = explain_one(&world, &[]);
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI culprit {} -->", ids[1])), "{out}");
+
+    // Which one failed can't be told when two merges added one, or there was one before.
+    let empty = ("green", &[("tests/t.rs", ""), ("tests/u.rs", "")][..]);
+    let before = ("green", &[("tests/t.rs", one), ("tests/u.rs", "")][..]);
+    let (first, second) = (("A (#1)", &[("tests/t.rs", one)][..]), ("B (#2)", &[("tests/u.rs", one)][..]));
+    for merges in [[empty, first, second], [before, ("C (#1)", &[][..]), second]] {
+        let ids = explain_history(&world, &merges, job);
+        let (code, out, err) = explain_one(&world, &[]);
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains("Can't tell which of the 2 merges without running the job at them"), "{out}");
+        assert!(out.contains(&format!("<!-- explain-red verdict: CI unknown {}..{} -->", ids[0], ids[2])), "{out}");
+    }
+}
+
+/// #122: a step was rerun without its own `env:`, so it passed, and the failure was called flaky.
+#[cfg(unix)]
+#[test]
+fn explain_reruns_a_step_with_its_own_env_or_not_at_all() {
+    let world = explain_world("explain_step_env");
+    write(&world.root, "ci-verdict.toml", "[check.rust]\npaths = ['**/*.rs']\n[[replay]]\njob = 'ci/test'\n");
+    let workflow = |mode: &str| {
+        format!(
+            "on: push\nenv:\n  COLOR: always\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: scripts/check.sh\n        env:\n          MODE: {mode}\n"
+        )
+    };
+    let script = "#!/bin/sh\nif [ \"$MODE\" = strict ] && grep -q bad state; then echo 'error: bad'; exit 1; fi\n";
+    write(&world.root, "scripts/check.sh", script);
+    let path = world.root.join("scripts/check.sh");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    let job = r#"{"id":11,"name":"test","conclusion":"failure","labels":["ubuntu-latest"],"steps":[{"name":"Run scripts/check.sh","conclusion":"failure"}]}"#;
+    std::fs::write(world.fake.join("log-11"), "error: bad\n").expect("write");
+    let history = |mode: &str| {
+        let text = workflow(mode);
+        let green = [(".github/workflows/ci.yml", text.as_str()), ("state", "ok\n")];
+        explain_history(&world, &[("green", &green), ("Fine (#1)", &[("one", mode)]), ("Break it (#2)", &[("state", "bad\n")])], job)
+    };
+    let ids = history("strict");
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("`export MODE=strict; scripts/check.sh`"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI culprit {} -->", ids[2])), "{out}");
+    // An expression: the step isn't rerun, and nothing is called flaky.
+    let ids = history("${{ vars.MODE }}");
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let reason = "Inferred, not rerun: `test`: its step 'Run scripts/check.sh' sets MODE to an expression, so its environment isn't known.";
+    assert!(out.contains(reason) && !out.to_lowercase().contains("flaky"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI unknown {}..{} -->", ids[0], ids[2])), "{out}");
+    // One that passes with all the step sets is still flaky, and what the workflow sets is named.
+    history("lax");
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("**the failure doesn't reproduce**") && out.contains("It ran without what the workflow sets for every job: COLOR."),
+        "{out}"
+    );
+}
+
 /// A job the pull request's run skipped, left out or gave no conclusion didn't run there; one that
 /// ended any other way than green ran, and was merged anyway.
 #[cfg(unix)]

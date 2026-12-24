@@ -1153,6 +1153,8 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
     let workflow_stem = wf_file.strip_suffix(".yaml").or_else(|| wf_file.strip_suffix(".yml")).unwrap_or(&wf_file).to_owned();
     let (mut checks, mut kinds, mut ran_jobs, mut not_here): (Vec<String>, Vec<explain::Kind>, Vec<String>, Vec<String>) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // What the workflow's own `env:` sets, which no rerun has.
+    let mut left_out: BTreeSet<String> = BTreeSet::new();
     let (mut all_tests_set, mut all_log): (BTreeSet<(String, String)>, String) = (BTreeSet::new(), String::new());
     report.push_str("\nFailed:\n");
     for job in &failed {
@@ -1195,6 +1197,15 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
                 }
             }
         };
+        let envs = match explain::step_env(envs, &step, info.as_ref(), entry) {
+            Ok(envs) => envs,
+            Err(reason) => {
+                not_here.push(format!("`{}`: {reason}", job.name));
+                continue;
+            }
+        };
+        let ignored = |key: &String| entry.is_some_and(|entry| entry.ignore.contains(key)) || envs.iter().any(|(held, _)| held == key);
+        left_out.extend(info.iter().flat_map(|info| &info.outer).filter(|key| !ignored(key)).cloned());
         checks.push(format!("{}{command}", explain::export_prefix(&envs)));
         kinds.push(kind);
         ran_jobs.push(format!("`{}`", job.name));
@@ -1249,23 +1260,7 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
             ));
             return Ok((workflow, format!("outside-or-flaky {red}")));
         }
-        let found = culprit::inferred(&merges, &all_tests, |name| {
-            let log = git_out(
-                &dir,
-                &[
-                    "log",
-                    "--first-parent",
-                    "--reverse",
-                    "--format=%H",
-                    "-S",
-                    &format!("fn {name}"),
-                    "--end-of-options",
-                    &format!("{green}..{red}"),
-                ],
-            )
-            .unwrap_or_default();
-            log.lines().next().map(str::trim).filter(|sha| !sha.is_empty()).map(str::to_owned)
-        });
+        let found = culprit::inferred(&merges, &all_tests, |name| added_by(&dir, name, &green, &red));
         let rerun = format!("`gh workflow run {} -f job=<job> -f ref=<sha>`", raw.path);
         let Some((sha, how)) = found else {
             report.push_str(&format!("Can't tell which of the {n} merges without running the job at them: {rerun}.\n"));
@@ -1364,6 +1359,12 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
                         ran_jobs.join(", ")
                     ));
                 }
+                if !left_out.is_empty() {
+                    let keys = left_out.into_iter().collect::<Vec<_>>().join(", ");
+                    report.push_str(&format!(
+                        "It ran without what the workflow sets for every job: {keys}. If the check reads that, this may be why.\n"
+                    ));
+                }
                 push_fence(report, &all_log, 15);
                 return Ok((workflow, format!("flaky {red}")));
             }
@@ -1376,12 +1377,7 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
         if name.is_empty() {
             continue;
         }
-        let found = git_out(
-            &dir,
-            &["log", "-1", "--format=%H", "-S", &format!("fn {name}"), "--end-of-options", &format!("{culprit}^..{culprit}")],
-        )
-        .unwrap_or_default();
-        if !found.trim().is_empty() {
+        if added_by(&dir, name, &format!("{culprit}^"), &culprit).is_some() {
             report.push_str(&format!("- The failed test `{name}` is new in this merge.\n"));
         }
     }
@@ -1476,6 +1472,44 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
         report.push_str(&format!("  None of them touches a file the failure names or #{pr_number} changes.\n"));
     }
     Ok((workflow, format!("culprit {culprit}")))
+}
+
+/// What finds the function `name` in a file, as an extended regular expression: `fn adds(` or `fn adds<`, and not
+/// `fn adds_twice(`. `None` for a name that isn't a function's, as one with a sign that means something in the expression.
+fn function_pattern(name: &str) -> Option<String> {
+    let is_name = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    is_name.then(|| format!("(^|[^[:alnum:]_])fn[[:space:]]+(r#)?{name}[[:space:]]*[(<]"))
+}
+
+/// The one merge after `from`, up to `to`, that added the function `name`. `None` when none did, and when it can't be told:
+/// there was a function of that name at `from`, more than one merge added one, or git can't say.
+fn added_by(dir: &Path, name: &str, from: &str, to: &str) -> Option<String> {
+    let pattern = function_pattern(name)?;
+    let range = format!("{from}..{to}");
+    let log = ["log", "--first-parent", "--reverse", "--format=%H", "--pickaxe-regex", "-S", &pattern, "--end-of-options", &range];
+    let log = git_out(dir, &log).ok()?;
+    let mut touched = log.lines().map(str::trim).filter(|sha| !sha.is_empty()).peekable();
+    // The lines of the files at `rev` that have it.
+    let count = |rev: &str| -> Option<usize> {
+        let out = git_in(dir, &["grep", "-c", "-h", "-I", "-E", "-e", &pattern, rev]).ok()?;
+        match out.status.code() {
+            Some(0) => String::from_utf8_lossy(&out.stdout).lines().map(|n| n.trim().parse::<usize>().ok()).sum(),
+            Some(1) => Some(0),
+            _ => None,
+        }
+    };
+    touched.peek()?;
+    if count(from)? > 0 {
+        return None;
+    }
+    let mut found = None;
+    for sha in touched {
+        // A merge that only moves it, or takes one out, adds none.
+        if count(sha)? > count(&format!("{sha}^"))? && found.replace(sha.to_owned()).is_some() {
+            return None;
+        }
+    }
+    found
 }
 
 /// Runs the derived checks at commits already judged to be on the branch, in one work tree.
