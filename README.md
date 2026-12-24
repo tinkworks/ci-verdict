@@ -272,7 +272,8 @@ all, since a skipped check counts as passing; its `continue-on-error:` must be a
 required check red without it: one whose every check is required, or one that another job with a required check needs. So checks that are each
 required need not need each other. That counts only for a check that no other job posts, in any of the workflows: of two jobs with the same
 check, the files don't say which one GitHub takes. If another job may post it, by a name only GitHub knows, the line says that it can't
-tell, exit 2. A required job with `if: always()` is trusted to look at the results of the jobs it needs, as `gate` does: the command doesn't
+tell, exit 2. An expression in a name can be anything, also empty. GitHub's documentation doesn't say whether it trims a name or tells
+upper from lower case, so a name that differs only in case or spaces may be the same check too. A required job with `if: always()` is trusted to look at the results of the jobs it needs, as `gate` does: the command doesn't
 read its steps. Where the other job needs this one, the line says so instead of asking for a cycle. A job
 deliberately left out is listed with `--outside <workflow>:<job>` (repeatable), with its reason where it is
 left out, and so is a needed job that may fail (below); an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no

@@ -326,8 +326,10 @@ pub(crate) fn add_posters(file: &str, text: &str, required: &[String], posters: 
                 Some(checks) => {
                     let times = job.every.iter().filter(|check| *check == name).count();
                     *(if checks.contains(name) { &mut count.surely } else { &mut count.maybe }) += times;
+                    count.maybe += job.every.iter().filter(|check| *check != name && may_be_same(check, name)).count();
                     // When it is skipped, a matrix job posts its name unexpanded instead.
-                    count.maybe += usize::from(skippable && job.unexpanded.contains(name));
+                    count.maybe += usize::from(skippable && job.unexpanded.iter().any(|written| may_be_same(written, name)));
+                    count.maybe += usize::from(job.check.trim().is_empty() && may_post(job, name));
                 }
                 None => count.maybe += usize::from(may_post(job, name)),
             }
@@ -336,37 +338,101 @@ pub(crate) fn add_posters(file: &str, text: &str, required: &[String], posters: 
     Ok(())
 }
 
-/// Whether `job`, whose checks only GitHub knows, may post the check `name`, by what is written of its name.
+/// A part of a check's name.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Text(&'a str),
+    /// What only GitHub knows. It can be anything, and also empty.
+    Any,
+}
+
+/// Whether `job`, whose checks only GitHub knows, may post the check `name`, by what is written of its name. The answer
+/// is no only where the written text rules it out.
 fn may_post(job: &Job<'_>, name: &str) -> bool {
-    if job.unexpanded.iter().any(|written| written == name) {
-        return true;
-    }
-    // What the name has around its expressions. Each of them can be anything.
-    let (mut pieces, mut rest) = (Vec::new(), job.check.as_str());
+    // What GitHub does with a blank name isn't documented: it may take the id, as without a name.
+    let written = if job.check.trim().is_empty() { &job.id } else { &job.check };
+    let (mut own, mut rest) = (Vec::new(), written.as_str());
     while let Some((before, after)) = rest.split_once("${{") {
-        pieces.push(before);
-        let Some((_, after)) = after.split_once("}}") else { return true };
+        let Some((expression, after)) = after.split_once("}}") else { return true };
+        // A `}}` in a text of the expression doesn't end it.
+        if expression.matches('\'').count() % 2 == 1 {
+            return true;
+        }
+        own.extend([Part::Text(before), Part::Any]);
         rest = after;
     }
-    let Some(first) = pieces.first().map(|first| first.trim_start()) else {
-        // A matrix puts its values after a name without an expression, and a called workflow the name of its job.
-        let after = if field(&job.fields, "uses").is_some() { " / " } else { " (" };
-        return name.strip_prefix(rest).is_some_and(|tail| tail.starts_with(after)) || cut(name, rest);
-    };
-    if cut(name, first) {
+    own.push(Part::Text(rest));
+    if let Some(Part::Text(first)) = own.first()
+        && cut(name, first)
+    {
         return true;
     }
-    let Some(mut left) = name.strip_prefix(first) else { return false };
-    for piece in &pieces[1..] {
-        let Some((_, after)) = left.split_once(piece) else { return false };
-        left = after;
+    // A matrix puts its values after the name, and a called workflow the names of its jobs, after those of the calls in it.
+    let values = [Part::Text(" ("), Part::Any];
+    let called = [Part::Text(" / "), Part::Any];
+    let matrix = field(&job.fields, "strategy").is_some_and(|node| !is_null(node));
+    let calls = field(&job.fields, "uses").is_some();
+    let with = |tail: &[Part<'_>]| fits(&[own.as_slice(), tail].concat(), name);
+    with(&[]) || (matrix && !calls && with(&values)) || (calls && with(&called)) || (calls && matrix && with(&[values, called].concat()))
+}
+
+/// Whether GitHub may take the checks `written` and `name` for one. Its documentation doesn't say whether it trims a name
+/// or tells upper from lower case, so names that differ only so may be the same.
+fn may_be_same(written: &str, name: &str) -> bool {
+    fits(&[Part::Text(written)], name) || (written.encode_utf16().count() > NAME_CHARS && cut(name, written))
+}
+
+/// Whether `parts`, one after the other, can be `name`, without regard to case, to spaces at either end and to how many
+/// there are in a row.
+fn fits(parts: &[Part<'_>], name: &str) -> bool {
+    let name = folded(name.trim());
+    // How much of `name` the parts so far can be.
+    let mut ends = BTreeSet::from([0]);
+    for part in parts {
+        let Part::Text(text) = part else {
+            ends = ends.first().map_or_else(BTreeSet::new, |first| (*first..=name.len()).collect());
+            continue;
+        };
+        for c in folded(text) {
+            let mut next = BTreeSet::new();
+            for end in ends {
+                if name.get(end) == Some(&c) {
+                    next.insert(end + 1);
+                }
+                // A space at an end of the name, or after another one, may not count.
+                if c == ' ' && (end == 0 || end == name.len() || name[end - 1] == ' ') {
+                    next.insert(end);
+                }
+            }
+            ends = next;
+        }
     }
-    left.ends_with(rest.trim_end()) || (field(&job.fields, "uses").is_some() && left.contains(&format!("{rest} / ")))
+    ends.contains(&name.len())
+}
+
+/// `text` without case, and with each run of spaces as one.
+fn folded(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if !c.is_whitespace() {
+            out.extend(c.to_lowercase().flat_map(char::to_uppercase));
+        } else if out.last() != Some(&' ') {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// Whether `name` is as long as GitHub lets a name be, so that it may be cut, and begins as `start` does.
 fn cut(name: &str, start: &str) -> bool {
-    name.encode_utf16().count() >= NAME_CHARS && name.chars().zip(start.chars().take(NAME_CHARS - 3)).all(|(a, b)| a == b)
+    // Neither the `...` nor a character that the cut splits is compared.
+    let mut units = 0;
+    let kept = name.trim_start().chars().take_while(|c| {
+        units += c.len_utf16();
+        units < NAME_CHARS - 3
+    });
+    let kept = folded(&kept.collect::<String>());
+    name.encode_utf16().count() >= NAME_CHARS && kept.iter().zip(folded(start.trim_start())).all(|(a, b)| *a == b)
 }
 
 /// Whether each of `jobs` turns one of the `required` checks red when it fails, with `posters` the jobs of all workflows.
@@ -2097,6 +2163,12 @@ mod tests {
         let long = format!("t {}...", "x".repeat(95));
         let matrix = "\n    strategy:\n      matrix: ${{ fromJSON(vars.M) }}\n    runs-on: x";
         let called = "\n    uses: o/r/.github/workflows/w.yml@v1";
+        let called_matrix = "\n    strategy:\n      matrix:\n        v: [1, 2]\n    uses: o/r/.github/workflows/w.yml@v1";
+        let empty = "\n    strategy:\n      matrix:\n        n: ['', nightly]\n    runs-on: x";
+        let plain = "\n    runs-on: x";
+        let long_plain = format!("t {}", "x".repeat(120));
+        let wide_name = format!("t {}", "\u{1f980}".repeat(60));
+        let wide = format!("t {}...", "\u{1f980}".repeat(48));
         for (name, kind, check, want) in [
             ("${{ matrix.n }}", matrix, "fmt", true),
             ("a ${{ matrix.n }} b", matrix, "a x b", true),
@@ -2113,12 +2185,71 @@ mod tests {
             ("t", called, "t (1)", false),
             ("${{ matrix.n }} c", called, "x c / fmt", true),
             ("${{ matrix.n }} c", called, "x / fmt", false),
+            // An expression can be empty, and whether GitHub then trims the name isn't documented.
+            ("fmt ${{ matrix.n }}", empty, "fmt", true),
+            ("${{ matrix.n }} fmt", empty, "fmt", true),
+            ("fmt ${{ matrix.n }}", matrix, "fmt", true),
+            ("${{ matrix.n }} fmt ${{ matrix.o }}", matrix, "fmt", true),
+            ("fmt ${{ matrix.n }} all", matrix, "fmt all", true),
+            ("fmt ${{ matrix.n }}", matrix, "fmts", false),
+            ("fmt ${{ matrix.n }}", matrix, "lint", false),
+            ("a${{ matrix.n }}b${{ matrix.o }}bc", matrix, "abbc", true),
+            ("a${{ matrix.n }}b${{ matrix.o }}bc", matrix, "abc", false),
+            // The jobs of a called workflow, with a matrix of the caller, of a call in it, or of both.
+            ("build", called_matrix, "build (1) / fmt", true),
+            ("build", called_matrix, "build (1) / inner (2) / fmt", true),
+            ("build", called_matrix, "build / fmt", true),
+            ("build", called_matrix, "build (1)", false),
+            ("build", called_matrix, "builds (1) / fmt", false),
+            ("build", called, "build / inner (2) / fmt", true),
+            ("build", called, "build (1) / fmt", false),
+            ("build ${{ matrix.v }}", called_matrix, "build / fmt", true),
+            ("build ${{ matrix.v }}", called_matrix, "Build 1 / inner / fmt", true),
+            ("build ${{ matrix.v }}", called_matrix, "fmt", false),
+            // Case and spaces, which GitHub's documentation says nothing of.
+            ("fmt", plain, "Fmt", true),
+            ("fmt", plain, "fmt ", true),
+            ("' fmt'", plain, "fmt", true),
+            ("fmt  all", plain, "fmt all", true),
+            ("fmt all", plain, "fmtall", false),
+            ("fmt", plain, "lint", false),
+            ("FMT ${{ matrix.n }}", matrix, "fmt 1", true),
+            ("T", called, "t / fmt", true),
+            ("' '", plain, "j", true),
+            ("' '", plain, "fmt", false),
+            // A `}}` in a text of an expression doesn't end it.
+            ("\"${{ format('{0}}}', 'x') }}\"", plain, "x}", true),
+            // Names that GitHub cuts.
+            (wide_name.as_str(), matrix, wide.as_str(), true),
+            (long_plain.as_str(), plain, long.as_str(), true),
+            (long_plain.as_str(), plain, wide.as_str(), false),
         ] {
             let text = format!("on: pull_request\njobs:\n  j:\n    name: {name}{kind}\n");
             let mut posters = Posters::default();
             add_posters("w.yml", &text, &[check.to_owned()], &mut posters).expect("read");
             let count = &posters.0[check];
             assert_eq!((count.surely, count.maybe), (0, usize::from(want)), "{name}{kind}: {check}");
+        }
+    }
+
+    /// GitHub skips a matrix job before it expands the matrix, and posts its name as written.
+    #[test]
+    fn a_matrix_job_that_can_be_skipped_may_post_its_name_unexpanded() {
+        for (cond, name, check, want) in [
+            ("", "fmt", "fmt", 0),
+            ("    if: always()\n", "fmt", "fmt", 0),
+            ("    if: github.actor == 'x'\n", "fmt", "fmt", 1),
+            ("    if: github.actor == 'x'\n", "Fmt", "fmt", 1),
+            ("    if: github.actor == 'x'\n", "fmt", "lint", 0),
+            ("    if: github.actor == 'x'\n", "t ${{matrix.n}}", "t ${{ matrix.n }}", 1),
+        ] {
+            let text = format!(
+                "on: pull_request\njobs:\n  j:\n    name: {name}\n{cond}    strategy:\n      matrix:\n        n: [1, 2]\n    runs-on: x\n"
+            );
+            let mut posters = Posters::default();
+            add_posters("w.yml", &text, &[check.to_owned()], &mut posters).expect("read");
+            let count = &posters.0[check];
+            assert_eq!((count.surely, count.maybe), (0, want), "{cond}{name}: {check}");
         }
     }
 

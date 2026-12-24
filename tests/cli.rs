@@ -2089,6 +2089,45 @@ fn workflows_names_a_job_whose_check_another_workflow_posts_too() {
     assert_eq!(run(a, &other(&maybe("test ${{ matrix.n }}"))).0, Some(0));
 }
 
+/// Another job may post a required check when an expression in its name is empty, when it calls a workflow for each job of
+/// a matrix, when it is skipped, or when its name differs only in case or outer spaces: can't tell, never a pass.
+#[test]
+fn workflows_cannot_tell_when_another_job_may_post_a_required_check() {
+    let run = |check: &str, other: &str| {
+        let head = "on: [pull_request, merge_group]\njobs:\n";
+        let a = format!("{head}  own:\n    name: {check}\n    runs-on: x\n  ci:\n    runs-on: x\n");
+        let dir = workflows_dir("workflows_may_post", &[("a.yml", &a), ("b.yml", &format!("{head}{other}"))]);
+        ci_verdict_err(&dir, &["workflows", "--dir", dir.to_str().expect("path"), "--required", "ci", "--required", check])
+    };
+    let named = |name: &str| {
+        format!("  x:\n    name: {name}\n    strategy:\n      matrix:\n        n: ['', nightly]\n        v: [1, 2]\n    runs-on: x\n")
+    };
+    let called = "  build:\n    strategy:\n      matrix:\n        v: [1, 2]\n    uses: ./.github/workflows/w.yml\n";
+    let skipped = "  fmt:\n    if: github.actor == 'x'\n    strategy:\n      matrix:\n        v: [1, 2]\n    runs-on: x\n";
+    for (check, other) in [
+        ("fmt", named("fmt ${{ matrix.n }}")),
+        ("fmt", named("${{ matrix.n }} fmt")),
+        ("build (1) / fmt", called.to_owned()),
+        ("build (1) / inner (2) / fmt", called.to_owned()),
+        ("fmt", skipped.to_owned()),
+        ("fmt", "  Fmt:\n    runs-on: x\n".to_owned()),
+        ("fmt", "  x:\n    name: 'fmt '\n    runs-on: x\n".to_owned()),
+    ] {
+        let (code, out, err) = run(check, &other);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{check}\n{other}{err}");
+        assert!(err.contains("a.yml: can't tell whether a failure of job own turns a required check red"), "{check}\n{other}{err}");
+    }
+    // A name that differs otherwise is a clean pass.
+    for (check, other) in [
+        ("fmt", "  lint:\n    runs-on: x\n".to_owned()),
+        ("fmt", named("test ${{ matrix.n }}")),
+        ("fmt", called.to_owned()),
+        ("test (1) / fmt", called.to_owned()),
+    ] {
+        assert_eq!(run(check, &other), (Some(0), String::new(), String::new()), "{check}\n{other}");
+    }
+}
+
 /// #123: the check GitHub posts for a skipped matrix job has spaces in its expression, also where the file has none.
 #[test]
 fn workflows_knows_a_skipped_matrix_job_by_the_name_github_posts() {
