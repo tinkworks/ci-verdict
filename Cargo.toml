@@ -14,6 +14,11 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "audit"
+path = "tests/audit.rs"
+required-features = ["cli"]
+
+[[test]]
 name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli"]

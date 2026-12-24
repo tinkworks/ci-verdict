@@ -298,6 +298,27 @@ line is still printed:
 ci-verdict workflows --outside ci.yml:cache-prune
 ```
 
+`audit` runs an advisory check and says which of three things happened, so that a check that couldn't run isn't taken for
+a vulnerable dependency, or the other way round:
+
+```bash
+ci-verdict audit cargo deny --locked check advisories
+ci-verdict audit --report report.txt bun audit
+```
+
+| `result=` | Exit | When |
+| --- | --- | --- |
+| `clean` | 0 | The command exited 0 |
+| `advisories` | 1 | It failed, and a line of its output says it found some |
+| `broken` | 2 | It failed without such a line (a wrong flag, no network, a crash), can't be started, or its output can't be written |
+
+The line is `advisories FAILED` from cargo-deny, `4 vulnerabilities (1 critical, 3 high)` from `bun audit` and `npm audit`, or
+npm's `2 high severity vulnerabilities`; the output of another tool that fails is `broken`. Everything after the first word of the
+command goes to the command, so `--report` comes before it. No shell reads it. Its stdout and stderr are printed as they come, and
+appended to the file `--report` or else `$REPORT` names. The `result=` line goes to stdout, and to the file
+`$GITHUB_OUTPUT` names, so a later step or job can read it. A `broken` one also prints an `::error` line with the reason. A
+step that ends before there is a result, such as one that couldn't install the tool, writes none: treat that as `broken` too.
+
 `main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as
 `JOB=FILE`; it needs no network:
 
@@ -485,9 +506,9 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Planned, or green; or a finished `explain` report, whatever its verdict |
-| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job |
-| 2 | Can't decide: a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 0 | Planned, or green; or a clean `audit`; or a finished `explain` report, whatever its verdict |
+| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job; or `audit` found advisories |
+| 2 | Can't decide: an `audit` that couldn't run, a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 
