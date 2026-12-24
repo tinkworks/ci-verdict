@@ -51,6 +51,39 @@ impl Job {
     }
 }
 
+/// What a job says was checked elsewhere, such as by a gate that signed it. Nothing here verifies that: the job did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence(Result<(String, BTreeMap<String, String>), String>);
+
+impl Evidence {
+    /// For the full id of one commit: the names of the checks that passed on it, each with who says so.
+    pub fn new(commit: impl Into<String>, checks: BTreeMap<String, String>) -> Self {
+        Self(Ok((commit.into(), checks)))
+    }
+
+    /// The job gave something that can't be read, for this reason. It satisfies nothing.
+    pub fn unreadable(why: impl Into<String>) -> Self {
+        Self(Err(why.into()))
+    }
+
+    /// Who says that `check` passed on `commit`, or why this doesn't say so.
+    fn says(&self, check: &str, commit: Option<&str>) -> Result<&str, String> {
+        let (of, checks) = self.0.as_ref().map_err(|why| format!("can't be read: {}", code(&cut(why))))?;
+        let commit = commit.ok_or("can't be matched, as the pull request's commit isn't known")?;
+        // A short id, or none, could be the start of many.
+        if !full_id(commit) || of != commit {
+            return Err(format!("is for commit {}, not {}", code(&cut(of)), code(commit)));
+        }
+        let by = checks.get(check).ok_or("doesn't name this check")?;
+        if by.trim().is_empty() { Err("doesn't say by whom it was checked".into()) } else { Ok(by) }
+    }
+}
+
+/// A commit's id as git and GitHub write it in full, with SHA-1 or SHA-256.
+fn full_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Whether a change passed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -65,13 +98,34 @@ pub struct Verdict {
 /// A job the plan doesn't name is green when it succeeded or was skipped, and red when it failed, was cancelled or ended any
 /// other way.
 pub fn judge(plan: &Plan, needs: &BTreeMap<String, Job>) -> Verdict {
+    judge_with_evidence(plan, needs, None, &BTreeMap::new())
+}
+
+/// [`judge`], but a planned check that skipped is green too if a job that its [`Check::satisfied_by`](crate::Check) names
+/// succeeded and its evidence, in `evidence` by the job's name, says that the check passed on exactly `commit`. The summary
+/// lists such checks with the job and who says so.
+///
+/// `commit` is the full id of the commit that the evidence has to be for, from a source that whoever wrote the change can't
+/// choose. Without it no evidence counts.
+pub fn judge_with_evidence(
+    plan: &Plan,
+    needs: &BTreeMap<String, Job>,
+    commit: Option<&str>,
+    evidence: &BTreeMap<String, Evidence>,
+) -> Verdict {
     let mut problems = Vec::new();
+    let mut satisfied = String::new();
     let mut rows = String::new();
     for (name, check) in &plan.checks {
         let result = needs.get(name).map_or("missing", |j| j.result.as_str());
         match (check.run, result) {
             (true, "success") | (false, "success" | "skipped") => {}
-            (true, "skipped") => problems.push(format!("{} was planned but skipped", code(name))),
+            (true, "skipped") => match satisfied_by(name, &check.satisfied_by, needs, commit, evidence) {
+                Ok((job, by)) => {
+                    let _ = writeln!(satisfied, "- {}: job {} says {}", code(name), code(job), code(&cut(by)));
+                }
+                Err(why) => problems.push(format!("{} was planned but skipped{why}", code(name))),
+            },
             (_, "missing") => problems.push(format!("{} is in the plan but not in `needs`", code(name))),
             (_, other) => problems.push(format!("{}: {}", code(name), word(other))),
         }
@@ -94,8 +148,49 @@ pub fn judge(plan: &Plan, needs: &BTreeMap<String, Job>) -> Verdict {
     if !problems.is_empty() {
         out.push('\n');
     }
+    if !satisfied.is_empty() {
+        let _ = writeln!(out, "Didn't run here, satisfied by evidence for commit {}:\n\n{satisfied}", code(commit.unwrap_or_default()));
+    }
     let _ = write!(out, "| Check | Planned | Result | Why |\n| --- | --- | --- | --- |\n{rows}");
     Verdict { green: problems.is_empty(), summary: out }
+}
+
+/// The first of `jobs` that vouches for `check`, with who says so, or why none does, to end a sentence.
+fn satisfied_by<'a>(
+    check: &str,
+    jobs: &'a [String],
+    needs: &BTreeMap<String, Job>,
+    commit: Option<&str>,
+    evidence: &'a BTreeMap<String, Evidence>,
+) -> Result<(&'a str, &'a str), String> {
+    let mut why = String::new();
+    for job in jobs {
+        let said = match needs.get(job).map(|job| job.result.as_str()) {
+            None => Err("is not in `needs`".to_owned()),
+            Some("success") => match evidence.get(job) {
+                Some(evidence) => evidence.says(check, commit).map_err(|why| format!("gave evidence that {why}")),
+                None => Err("gave no evidence".to_owned()),
+            },
+            Some(result) => Err(format!("ended with {}, so its evidence doesn't count", word(result))),
+        };
+        match said {
+            Ok(by) => return Ok((job, by)),
+            Err(reason) => {
+                let _ = write!(why, "; job {} {reason}", code(job));
+            }
+        }
+    }
+    Err(why)
+}
+
+/// The start of a text that a job wrote, which can be long.
+fn cut(text: &str) -> String {
+    const MAX: usize = 200;
+    let mut start: String = text.chars().take(MAX).collect();
+    if start.len() < text.len() {
+        start.push_str("...");
+    }
+    start
 }
 
 /// Text that a stranger may have written, between backticks: there, GitHub makes no link, mention or image of it. Nothing but a
@@ -178,6 +273,32 @@ mod tests {
             r#"{"result":"failure","result":"success"}"#,
         ] {
             assert!(serde_json::from_str::<BTreeMap<String, Job>>(&format!(r#"{{"rust":{entry}}}"#)).is_err(), "{entry}");
+        }
+    }
+
+    /// What a job wrote can't start a line, a cell or a link, and is cut.
+    #[test]
+    fn evidence_cannot_write_the_summary() {
+        let plan = r#"{"checks":{"rust":{"run":true,"why":"x","satisfied_by":["attest"]}}}"#;
+        let needs = serde_json::from_str(r#"{"rust":{"result":"skipped"},"attest":{"result":"success"}}"#).unwrap();
+        let (plan, commit) = (serde_json::from_str(plan).unwrap(), "a".repeat(40));
+        let judge =
+            |commit: &str, evidence| judge_with_evidence(&plan, &needs, Some(commit), &BTreeMap::from([("attest".to_owned(), evidence)]));
+        let by = |by: &str| BTreeMap::from([("rust".to_owned(), by.to_owned())]);
+        let verdict = judge(&commit, Evidence::new(&commit, by(&format!("`\n# @a{}", "x".repeat(1000)))));
+        assert!(verdict.green && verdict.summary.contains("says `'\\n# @axxx"), "{}", verdict.summary);
+        assert!(verdict.summary.contains("xxx...`") && verdict.summary.len() < 700, "{}", verdict.summary);
+        for (known, evidence) in [
+            (commit.as_str(), Evidence::new(&commit, by(" "))),
+            (&commit, Evidence::unreadable("`\n## Green")),
+            (&commit, Evidence::new(&commit[..39], by("a"))),
+            (&commit, Evidence::new("`\n## Green", by("a"))),
+            // Equal, but not the id of one commit.
+            ("", Evidence::new("", by("a"))),
+            ("main", Evidence::new("main", by("a"))),
+        ] {
+            let verdict = judge(known, evidence.clone());
+            assert!(!verdict.green && !verdict.summary.contains("\n## Green"), "{evidence:?}: {}", verdict.summary);
         }
     }
 

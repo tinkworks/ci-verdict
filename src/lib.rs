@@ -44,7 +44,7 @@ mod plan;
 mod result;
 
 pub use plan::{Check, CheckSettings, Config, Plan, ReplaySettings, Settings, Steps};
-pub use result::{Job, Verdict, judge};
+pub use result::{Evidence, Job, Verdict, judge, judge_with_evidence};
 
 /// Why a config can't be used.
 ///

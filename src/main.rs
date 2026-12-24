@@ -4,6 +4,7 @@ mod blobs;
 mod compile;
 mod crates;
 mod culprit;
+mod evidence;
 mod explain;
 mod fetch;
 mod gate;
@@ -84,7 +85,8 @@ enum Cmd {
         #[arg(long, default_value = "ci-verdict.toml")]
         config: PathBuf,
     },
-    /// Compare the plan with what the jobs did, and print a summary.
+    /// Compare the plan with what the jobs did, and print a summary. On a pull request, a planned check that skipped is green
+    /// if a job that its `satisfied_by` names succeeded and gave evidence for exactly the pull request's head commit.
     Result {
         /// The output of `plan`, in a file.
         #[arg(long)]
@@ -290,6 +292,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             // Without a change to judge, no crate needs to be found, and they are anywhere.
             let find = |check: &str, named: &[String]| if all { Ok(vec![PathBuf::new()]) } else { crates.find(check, named) };
             let workflow_readers = settings.workflow_readers.clone();
+            let evidence = settings.check.values().any(|check| !check.satisfied_by.is_empty());
             let kani_check = settings.check.iter().find(|(_, check)| check.kani).map(|(name, _)| name.clone());
             let config = Config::with_crates(settings, find).with_context(|| format!("{}", path.display()))?;
             if !check.is_empty() {
@@ -371,14 +374,32 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                     out.flush()?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                if scoped.is_empty() && !scoped_out.is_empty() { config.only_always(&only_scoped_out(&scoped_out)) } else { plan(&scoped) }
+                let mut plan = if scoped.is_empty() && !scoped_out.is_empty() {
+                    config.only_always(&only_scoped_out(&scoped_out))
+                } else {
+                    plan(&scoped)
+                };
+                // A pull request must not say itself what stands in for a check, so in doubt nothing does.
+                if let (Change::Commits(_, head), Some(base), Some(pr)) = (&change, &base, evidence::PullRequest::of_this_run())
+                    && evidence
+                    && !unsure
+                    && !changed.iter().any(is_own)
+                    && pr.left_config(&own, &text, base, head)
+                {
+                    config.accept_evidence(&mut plan);
+                }
+                plan
             };
             finish(&plan, &check)
         }
         Cmd::Kani { base, head, paths, all, event, config } => kani_cmd(base, head, paths, all, event, config),
         Cmd::Result { plan, needs } => {
             let plan: Plan = read_json(&plan)?;
-            let verdict = ci_verdict::judge(&plan, &read_json(&needs)?);
+            let text = std::fs::read_to_string(&needs).with_context(|| format!("read {}", needs.display()))?;
+            let jobs = serde_json::from_str(&text).with_context(|| format!("{}", needs.display()))?;
+            let given = evidence::given(&plan, &serde_json::from_str(&text).with_context(|| format!("{}", needs.display()))?);
+            let head = evidence::PullRequest::of_this_run().map(|pr| pr.head);
+            let verdict = ci_verdict::judge_with_evidence(&plan, &jobs, head.as_deref(), &given);
             print!("{}", verdict.summary);
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }

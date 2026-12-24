@@ -83,6 +83,11 @@ pub struct CheckSettings {
     /// changed file holds a needle, or when one can't be read.
     #[serde(default)]
     pub contains: Vec<String>,
+    /// Jobs whose evidence can stand in for this check when it was planned and skipped: see
+    /// [`judge_with_evidence`](crate::judge_with_evidence). [`Config::plan`] ignores it, as it can't tell whether the change
+    /// itself wrote this: only [`Config::accept_evidence`] puts it in a plan.
+    #[serde(default)]
+    pub satisfied_by: Vec<String>,
 }
 
 impl Settings {
@@ -118,7 +123,7 @@ impl Settings {
         }
         for (name, check) in &self.check {
             add(name);
-            for text in check.paths.iter().chain(&check.crates).chain(&check.contains) {
+            for text in check.paths.iter().chain(&check.crates).chain(&check.contains).chain(&check.satisfied_by) {
                 add(text);
             }
         }
@@ -190,6 +195,8 @@ pub struct Config {
     contains: Vec<Vec<String>>,
     /// The place of the `kani` check, if there is one.
     kani: Option<usize>,
+    /// The jobs whose evidence each check accepts, for those that do.
+    satisfied_by: BTreeMap<String, Vec<String>>,
     replay: Vec<ReplaySettings>,
 }
 
@@ -211,6 +218,15 @@ pub struct Check {
     pub run: bool,
     /// Why, for people. It can hold a path from the change.
     pub why: String,
+    /// The jobs whose evidence can stand in for it. Empty unless [`Config::accept_evidence`] was asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub satisfied_by: Vec<String>,
+}
+
+impl Check {
+    fn new(run: bool, why: String) -> Self {
+        Self { run, why, satisfied_by: Vec::new() }
+    }
 }
 
 impl Config {
@@ -241,6 +257,7 @@ impl Config {
         let mut all = patterns(&settings.full, Use::Full);
         all.extend(patterns(&settings.nothing, Use::Nothing));
         let (mut checks, mut folders, mut contains, mut kani) = (BTreeMap::new(), Vec::new(), Vec::new(), None);
+        let mut satisfied_by = BTreeMap::new();
         for (place, (name, c)) in settings.check.into_iter().enumerate() {
             if c.always == (!c.paths.is_empty() || !c.crates.is_empty() || !c.contains.is_empty() || c.kani) {
                 return Err(Error(format!("check `{name}`: set either `paths`, `crates` and/or `contains`, or `always = true`")).into());
@@ -258,6 +275,12 @@ impl Config {
             // An empty substring is in every text, so it would run the check for any change that has a file.
             if c.contains.iter().any(String::is_empty) {
                 return Err(Error(format!("check `{name}`: `contains` has an empty substring, which is in every file")).into());
+            }
+            if c.satisfied_by.iter().any(|job| job.is_empty() || *job == name) {
+                return Err(Error(format!("check `{name}`: `satisfied_by` names jobs other than the check's own, by their ids")).into());
+            }
+            if !c.satisfied_by.is_empty() {
+                satisfied_by.insert(name.clone(), c.satisfied_by);
             }
             contains.push(c.contains.clone());
             if !c.crates.is_empty() {
@@ -283,6 +306,7 @@ impl Config {
             checks,
             contains,
             kani,
+            satisfied_by,
             replay: settings.replay,
         })
     }
@@ -309,13 +333,23 @@ impl Config {
 
     /// Every check runs, without looking at any path.
     pub fn all(&self, why: &str) -> Plan {
-        Plan { checks: self.checks.keys().map(|name| (name.clone(), Check { run: true, why: why.into() })).collect() }
+        Plan { checks: self.checks.keys().map(|name| (name.clone(), Check::new(true, why.into()))).collect() }
+    }
+
+    /// Lets the jobs that `satisfied_by` names stand in for the checks of `plan`. Only for a change that is known to leave
+    /// the config as it is: one that writes its own `satisfied_by` could wave itself through.
+    pub fn accept_evidence(&self, plan: &mut Plan) {
+        for (name, jobs) in &self.satisfied_by {
+            if let Some(check) = plan.checks.get_mut(name) {
+                check.satisfied_by.clone_from(jobs);
+            }
+        }
     }
 
     /// Only the checks that always run, each with `why` -- for a change that, once what is not an input of
     /// the job being asked is set aside, leaves nothing for the other checks.
     pub fn only_always(&self, why: &str) -> Plan {
-        Plan { checks: self.checks.iter().map(|(name, always)| (name.clone(), Check { run: *always, why: why.into() })).collect() }
+        Plan { checks: self.checks.iter().map(|(name, always)| (name.clone(), Check::new(*always, why.into()))).collect() }
     }
 
     /// Whether a pattern covers `path`. A check that always runs has none, and none covers a path that takes too many steps.
@@ -511,7 +545,7 @@ impl Config {
                     None => (false, "no changed file needs it".into()),
                 },
             };
-            checks.insert(name.clone(), Check { run, why });
+            checks.insert(name.clone(), Check::new(run, why));
         }
         Plan { checks }
     }
@@ -819,6 +853,22 @@ mod tests {
         });
         let err = Config::parse(&format!("{CONFIG}{many}")).expect_err("too many entries");
         assert!(err.to_string().contains("more than 1000"), "{err}");
+    }
+
+    #[test]
+    fn a_plan_accepts_evidence_only_when_asked_and_only_from_other_jobs() {
+        let config = Config::parse("[check.rust]\npaths = ['*.rs']\nsatisfied_by = ['attest']\n[check.deny]\nalways = true\n").unwrap();
+        let mut plan = config.plan(&["a.rs".to_owned()]);
+        for plan in [&plan, &config.all("x"), &config.only_always("x")] {
+            assert!(plan.checks.values().all(|check| check.satisfied_by.is_empty()), "{plan:?}");
+            assert!(!serde_json::to_string(plan).unwrap().contains("satisfied_by"), "the output is as it was");
+        }
+        config.accept_evidence(&mut plan);
+        assert_eq!((&*plan.checks["rust"].satisfied_by, plan.checks["deny"].satisfied_by.len()), (&["attest".to_owned()][..], 0));
+        for bad in ["['']", "['rust']", "['attest', 'rust']"] {
+            let err = Config::parse(&format!("[check.rust]\npaths = ['*.rs']\nsatisfied_by = {bad}\n")).expect_err(bad);
+            assert!(err.to_string().contains("`satisfied_by` names jobs other than"), "{bad}: {err}");
+        }
     }
 
     const KANI: &str = "nothing = ['docs/**']\n[check.rust]\npaths = ['**/*.rs', '**/Cargo.toml', 'Cargo.lock']\n\

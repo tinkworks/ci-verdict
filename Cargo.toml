@@ -18,6 +18,11 @@ name = "cli"
 path = "tests/cli.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "evidence"
+path = "tests/evidence.rs"
+required-features = ["cli"]
+
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]
