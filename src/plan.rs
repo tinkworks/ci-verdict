@@ -353,14 +353,15 @@ impl Config {
     ///
     /// A `kani` check has no file contents to look for: without the harness crates, which only a checkout
     /// knows, it runs whenever one of its `paths` changed or a `crates/…/src/…` or `apps/…/src/…` file
-    /// changed, since either could need it.
+    /// changed, or a folder on the way there as a path of its own (`crates/m`, a submodule), since each could need it.
     pub fn plan_with_contents(&self, changed: &[String], read: &dyn Fn(&str) -> Option<String>) -> Plan {
         self.steps(changed).plan_with_contents(changed, read)
     }
 
     /// [`Config::plan_with_contents`], with the crates that have Kani harnesses, in the order to run them
     /// in. The `kani` check then runs for every one of them when one of its `paths` changed, and only for
-    /// its own crate when a file under a harness crate's `src/` changed. With no harness crates it only
+    /// its own crate when a file under a harness crate's `src/` changed, or the crate's folder or its `src` as a path of its
+    /// own, as git names a submodule. With no harness crates it only
     /// runs where everything does. Everything else is as in [`Config::plan_with_contents`].
     pub fn plan_with_contents_and_kani(
         &self,
@@ -373,7 +374,8 @@ impl Config {
 
     /// The crates with Kani harnesses that `changed` needs, each once: every one of `harness_crates`, in that order, when a
     /// path matches the `kani` check's `paths` or when [`Config::plan`] would run everything, whatever the reason; else
-    /// each harness crate with a changed file under its `src/`, in the order of the paths. So where the `kani` check of
+    /// each harness crate with a changed file under its `src/`, or whose folder or `src` is itself a path, as git names a
+    /// submodule that moved, in the order of the paths. So where the `kani` check of
     /// [`Config::plan_with_contents_and_kani`] runs for the same paths and harness crates, this names at least one, if there
     /// is any. Without a `kani` check, only its `paths` are missing.
     pub fn kani_crates(&self, changed: &[String], harness_crates: &[String]) -> Vec<String> {
@@ -387,7 +389,7 @@ impl Config {
             Some(crates) => match trigger {
                 Some(path) if crates.is_empty() => (false, format!("{} changed, but no crate has Kani harnesses", shown(path))),
                 Some(path) => (true, format!("{} changed, so every crate with Kani harnesses runs: {}", shown(path), crates.join(" "))),
-                None => match changed.iter().find(|path| harness_crate(path, crates).is_some()) {
+                None => match changed.iter().find(|path| !own_kani_crates(std::slice::from_ref(*path), crates).is_empty()) {
                     Some(path) => {
                         let own = own_kani_crates(changed, crates).join(" ");
                         (true, format!("{} changed, in a crate with Kani harnesses: {own}", shown(path)))
@@ -400,7 +402,7 @@ impl Config {
                     true,
                     format!("{} changed, but whether Kani harnesses are needed isn't known without a checkout, so it runs", shown(path)),
                 ),
-                None => match changed.iter().find(|path| formal_kani_crate(path).is_some()) {
+                None => match changed.iter().find(|path| kani_place(path).is_some()) {
                     Some(path) => (
                         true,
                         format!(
@@ -600,27 +602,38 @@ fn no_negation(patterns: &[String], whose: &str) -> Result<(), Error> {
     }
 }
 
-/// The crate of `crates/<crate>/src/…` or `apps/<crate>/src/…` in `path`, if it is one.
-fn formal_kani_crate(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("crates/").or_else(|| path.strip_prefix("apps/"))?;
-    let (crate_name, tail) = rest.split_once('/')?;
-    if crate_name.is_empty() {
+/// Where a changed path can touch a Kani harness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KaniPlace<'a> {
+    /// In the `src/` of this crate, or in all of it.
+    Crate(&'a str),
+    /// In any crate: the path is `crates` or `apps` itself.
+    Any,
+}
+
+/// Where `path` can touch a harness: `crates/<crate>/src/…` or `apps/<crate>/src/…`, and each folder on the way there. Git
+/// names a changed folder only when it is a submodule or a link, and then not the files in it.
+fn kani_place(path: &str) -> Option<KaniPlace<'_>> {
+    let (top, rest) = path.split_once('/').unwrap_or((path, ""));
+    if !["crates", "apps"].contains(&top) {
         return None;
     }
-    tail.strip_prefix("src/")?;
-    Some(crate_name)
+    let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    match (name, tail) {
+        ("", "") => Some(KaniPlace::Any),
+        ("", _) => None,
+        (_, "" | "src") => Some(KaniPlace::Crate(name)),
+        _ => tail.starts_with("src/").then_some(KaniPlace::Crate(name)),
+    }
 }
 
-/// The one of `harness_crates` that `path` is a source file of.
-fn harness_crate<'a>(path: &'a str, harness_crates: &[String]) -> Option<&'a str> {
-    formal_kani_crate(path).filter(|name| harness_crates.iter().any(|harness| harness == name))
-}
-
-/// Those of `harness_crates` that one of these paths is a source file of, each once, in the order of the paths.
+/// Those of `harness_crates` that one of these paths can touch a harness of, each once, in the order of the paths.
 fn own_kani_crates(changed: &[String], harness_crates: &[String]) -> Vec<String> {
     let mut own = Vec::new();
-    for name in changed.iter().filter_map(|path| harness_crate(path, harness_crates)) {
-        push_unique(&mut own, name);
+    for place in changed.iter().filter_map(|path| kani_place(path)) {
+        for name in harness_crates.iter().filter(|name| place == KaniPlace::Any || place == KaniPlace::Crate(name)) {
+            push_unique(&mut own, name);
+        }
     }
     own
 }
@@ -897,6 +910,38 @@ mod tests {
         assert!(full.run && full.why.contains("needs every check"), "{full:?}");
     }
 
+    /// #120: git names a submodule that moved by its own folder, and no file in it.
+    #[test]
+    fn kani_runs_for_a_submodule_on_the_way_to_a_harness() {
+        let both = ["proved", "two"];
+        let harness: Vec<String> = both.iter().map(|s| (*s).to_owned()).collect();
+        // Every path has a rule, or everything would run.
+        let config = Config::parse("nothing = ['**']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n").unwrap();
+        for (path, want) in [
+            ("crates/proved", &["proved"][..]),
+            ("crates/proved/src", &["proved"]),
+            ("crates/proved/src/vendored", &["proved"]),
+            ("apps/two", &["two"]),
+            ("crates", &both),
+            ("apps", &both),
+            ("crates/none", &[]),
+            ("crates/proved/tests", &[]),
+            ("crates/proved/srcs", &[]),
+            ("crates/proved2", &[]),
+            ("vendor/crates/proved", &[]),
+        ] {
+            assert_eq!(config.kani_crates(&[path.to_owned()], &harness), want, "{path}");
+            let check = config.plan_with_contents_and_kani(&[path.to_owned()], &|_| None, &harness).checks["kani"].clone();
+            assert_eq!(check.run, !want.is_empty(), "{path}: {check:?}");
+        }
+        // Without the harness crates, any of these could need it.
+        for (path, run) in [("crates/m", true), ("apps/m/src", true), ("crates", true), ("crates/m/Cargo.toml", false), ("vendor/m", false)]
+        {
+            let check = config.plan_with_contents(&[path.to_owned()], &|_| None).checks["kani"].clone();
+            assert_eq!(check.why.contains("isn't known without a checkout"), run, "{path}: {check:?}");
+        }
+    }
+
     #[test]
     fn kani_crates_classifies_in_path_order_without_duplicates() {
         let config = Config::parse(KANI).unwrap();
@@ -945,7 +990,9 @@ mod tests {
                     Some(_) => {}
                 }
             }
-            selected.extend(harness_crate(path, harness).map(str::to_owned));
+            if let ["crates" | "apps", name, "src", _, ..] = path.split('/').collect::<Vec<_>>()[..] {
+                selected.extend(harness.iter().find(|held| *held == name).cloned());
+            }
         }
         selected
     }
@@ -956,8 +1003,10 @@ mod tests {
     fn where_the_kani_check_runs_a_crate_is_named() {
         const PATTERNS: [&str; 9] =
             ["docs/**", "**/*.rs", "Cargo.lock", "crates/a/**", "apps/**", ".github/**", "ci/*", "**/src/**", "crates/*/*.toml"];
-        const PATHS: [&str; 11] = [
+        const PATHS: [&str; 13] = [
             "docs/a.md",
+            "crates/a",
+            "crates",
             "crates/a/src/l.rs",
             "crates/b/src/deep/m.rs",
             "crates/b/Cargo.toml",
