@@ -2500,6 +2500,33 @@ fn explain_names_the_merge_and_every_verdict() {
     explain_reset(&world);
 }
 
+/// A job the pull request's run skipped, left out or gave no conclusion didn't run there; one that
+/// ended any other way than green ran, and was merged anyway.
+#[cfg(unix)]
+#[test]
+fn explain_says_whether_the_pull_request_ran_the_failed_job() {
+    let world = explain_world("explain_pr_job");
+    let skipped = |why: &str| format!("/o/r/actions/runs/300)) didn't run `test` ({why}): the change skipped it.");
+    let merged = "#3's own run of `test` ended failure, and it merged anyway";
+    for (jobs, want) in [
+        (r#"{"name":"test","conclusion":"skipped"}"#, Some(skipped("skipped"))),
+        (r#"{"name":"test","conclusion":null}"#, Some(skipped("null"))),
+        (r#"{"name":"lint","conclusion":"success"}"#, Some(skipped("absent"))),
+        (r#"{"name":"test","conclusion":"failure"}"#, Some(merged.to_owned())),
+        (r#"{"name":"test","conclusion":"success"}"#, None),
+    ] {
+        std::fs::write(world.fake.join("jobs-300.json"), format!(r#"{{"jobs":[{jobs}]}}"#)).expect("write");
+        let (code, out, err) = explain_one(&world, &["--check-cmd", "! grep -q bad state"]);
+        assert_eq!(code, Some(0), "{jobs}: {out}{err}");
+        assert!(out.contains(&format!("<!-- explain-red verdict: CI culprit {} -->", world.ids[3])), "{jobs}: {out}");
+        if let Some(want) = &want {
+            assert!(out.contains(want.as_str()), "{jobs}: {out}");
+        }
+        assert_eq!(out.contains("the change skipped it"), want.as_ref().is_some_and(|want| want != merged), "{jobs}: {out}");
+        assert_eq!(out.contains("it merged anyway"), want.as_deref() == Some(merged), "{jobs}: {out}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn explain_refuses_bad_runs_and_bad_inputs() {
