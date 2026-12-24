@@ -3,6 +3,7 @@
 mod blobs;
 mod compile;
 mod crates;
+mod culprit;
 mod explain;
 mod fetch;
 mod gate;
@@ -1152,25 +1153,11 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
     let all_tests: Vec<(String, String)> = all_tests_set.into_iter().collect();
     let key_log = explain::excerpt(&all_log, 200);
 
-    let mut greens = fetch::green_runs(&args.repo, raw.workflow_id, &args.branch, &raw.event, &raw.created_at)
+    let greens = fetch::green_runs(&args.repo, raw.workflow_id, &args.branch, &raw.event, &raw.created_at)
         .with_context(|| "can't read the earlier green runs")?;
-    greens.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
-    let mut green: Option<(String, u64)> = None;
-    for candidate in greens {
-        if candidate.created_at.as_str() >= raw.created_at.as_str() {
-            continue;
-        }
-        if candidate.head_sha == red && raw.event != "schedule" {
-            continue;
-        }
-        let Ok(full) = commit(&dir, &candidate.head_sha) else {
-            continue;
-        };
-        if is_ancestor(&dir, &full, &red).unwrap_or(false) {
-            green = Some((full, candidate.id));
-            break;
-        }
-    }
+    let red_run = culprit::Red { sha: &red, created_at: &raw.created_at, scheduled: raw.event == "schedule" };
+    let green =
+        culprit::last_green(greens, &red_run, |sha| commit(&dir, sha).ok().filter(|full| is_ancestor(&dir, full, &red).unwrap_or(false)));
     let Some((green, green_run)) = green else {
         report.push_str(&format!(
             "\nNo earlier green {run_kind} of {workflow} on {} at an ancestor of the red commit: nothing to compare with.\n",
@@ -1200,7 +1187,7 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
         wt: None,
         outputs: std::collections::HashMap::new(),
     };
-    let mut culprit = String::new();
+    let culprit;
     if checks.is_empty() {
         report.push_str("\n### 1, 2. Inferred, not rerun\n\n");
         for reason in &not_here {
@@ -1213,42 +1200,29 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
             ));
             return Ok((workflow, format!("outside-or-flaky {red}")));
         }
-        let mut how = String::new();
-        if n == 1 {
-            culprit.clone_from(&merges[0]);
-            how.clone_from(&"the only merge in the range".to_owned());
-        } else {
-            for (_, test) in &all_tests {
-                let name = test.rsplit("::").next().unwrap_or_default();
-                if name.is_empty() {
-                    continue;
-                }
-                let found = git_out(
-                    &dir,
-                    &[
-                        "log",
-                        "--first-parent",
-                        "--reverse",
-                        "--format=%H",
-                        "-S",
-                        &format!("fn {name}"),
-                        "--end-of-options",
-                        &format!("{green}..{red}"),
-                    ],
-                )
-                .unwrap_or_default();
-                if let Some(first) = found.lines().next().map(str::trim).filter(|sha| !sha.is_empty()) {
-                    culprit.clone_from(&first.to_owned());
-                    how = format!("added the failed test `{name}`");
-                    break;
-                }
-            }
-        }
+        let found = culprit::inferred(&merges, &all_tests, |name| {
+            let log = git_out(
+                &dir,
+                &[
+                    "log",
+                    "--first-parent",
+                    "--reverse",
+                    "--format=%H",
+                    "-S",
+                    &format!("fn {name}"),
+                    "--end-of-options",
+                    &format!("{green}..{red}"),
+                ],
+            )
+            .unwrap_or_default();
+            log.lines().next().map(str::trim).filter(|sha| !sha.is_empty()).map(str::to_owned)
+        });
         let rerun = format!("`gh workflow run {} -f job=<job> -f ref=<sha>`", raw.path);
-        if culprit.is_empty() {
+        let Some((sha, how)) = found else {
             report.push_str(&format!("Can't tell which of the {n} merges without running the job at them: {rerun}.\n"));
             return Ok((workflow, format!("unknown {green}..{red}")));
-        }
+        };
+        culprit = sha;
         report.push_str(&format!(
             "Inferred from the history: {} {} ({how}). Run the job at the merges to confirm: {rerun}.\n",
             red::short(&culprit),
@@ -1309,28 +1283,18 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
                 push_block(report, output_at(&checker, &red), 10);
                 return Ok((workflow, format!("cant-run {red}")));
             }
-            1 if n == 0 => {
-                report.push_str(&format!(
-                    "It passed at {} and fails there now, with nothing merged since: **something outside the repository changed**, or the failure is flaky. No merge is to blame.\n",
-                    red::short(&green)
-                ));
-                push_block(report, output_at(&checker, &red), 15);
-                return Ok((workflow, format!("outside-or-flaky {red}")));
-            }
             1 => {
-                // Bisect: merges[lo] passes (-1 is the green commit), merges[hi] fails. A merge
-                // where the check can't run counts as passing; one that doesn't build as failing.
-                let (mut lo, mut hi, mut runs) = (-1_isize, n.cast_signed() - 1, 2_usize);
-                while hi - lo > 1 {
-                    let mid = explain::bisect_mid(lo, hi);
-                    runs += 1;
-                    if matches!(checker.check_at(&merges[mid])?, 1 | 4) {
-                        hi = mid.cast_signed();
-                    } else {
-                        lo = mid.cast_signed();
-                    }
-                }
-                culprit.clone_from(&merges[hi.cast_unsigned()]);
+                let Some(found) = culprit::first_failing(&merges, |sha| checker.check_at(sha))? else {
+                    report.push_str(&format!(
+                        "It passed at {} and fails there now, with nothing merged since: **something outside the repository changed**, or the failure is flaky. No merge is to blame.\n",
+                        red::short(&green)
+                    ));
+                    push_block(report, output_at(&checker, &red), 15);
+                    return Ok((workflow, format!("outside-or-flaky {red}")));
+                };
+                culprit = merges[found.index].clone();
+                // The green commit and the red one were rerun before.
+                let runs = found.reruns + 2;
                 report.push_str(&format!(
                     "It fails at the red commit. The first failing merge: **{} {}** ({n} merge(s), {runs} runs).\n",
                     red::short(&culprit),
@@ -1400,22 +1364,18 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
     let pr_url = format!("{base_url}/{}/actions/runs/{pr_run_id}", args.repo);
     let pr_jobs = fetch::run_jobs(&args.repo, pr_run_id).with_context(|| format!("can't read the jobs of run {pr_run_id}"))?;
     for job in &failed {
-        match pr_jobs.iter().find(|candidate| candidate.name == job.name) {
-            None => report.push_str(&format!(
-                "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` (absent): the change skipped it.\n",
+        let ended =
+            pr_jobs.iter().find(|candidate| candidate.name == job.name).map_or("absent", |ran| ran.conclusion.as_deref().unwrap_or("null"));
+        match ended {
+            "success" => {}
+            "absent" | "skipped" | "null" => report.push_str(&format!(
+                "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` ({ended}): the change skipped it.\n",
                 job.name
             )),
-            Some(ran) => match ran.conclusion.as_deref() {
-                Some("success") => {}
-                Some(other) => report.push_str(&format!(
-                    "- #{pr_number}'s own run of `{}` ended {other}, and it merged anyway ([{pr_run_id}]({pr_url})).\n",
-                    job.name
-                )),
-                None => report.push_str(&format!(
-                    "- #{pr_number}'s {workflow} run ([{pr_run_id}]({pr_url})) didn't run `{}` (null): the change skipped it.\n",
-                    job.name
-                )),
-            },
+            _ => report.push_str(&format!(
+                "- #{pr_number}'s own run of `{}` ended {ended}, and it merged anyway ([{pr_run_id}]({pr_url})).\n",
+                job.name
+            )),
         }
     }
     // The pull request's run tested it on main as main was when the run started.

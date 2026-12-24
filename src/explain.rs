@@ -215,12 +215,6 @@ pub(crate) fn classify_at(rc: i32, output: &str, kind: Kind, all_tests: &[(Strin
     if kind == Kind::Tests { 4 } else { 1 }
 }
 
-/// The middle merge to test next, between the last passing `lo` (-1 is the green commit) and
-/// the first failing `hi`.
-pub(crate) fn bisect_mid(lo: isize, hi: isize) -> usize {
-    isize::midpoint(lo, hi).cast_unsigned()
-}
-
 /// The report as it goes on the issue: at most 60,000 bytes, cut on a character boundary (the
 /// script's byte cut could split one), every `@` followed by a zero-width space so no mention
 /// reaches anyone, and — when the explain-red job itself did not succeed — a line saying so. The
@@ -408,13 +402,6 @@ mod tests {
         assert_eq!(replay_env("ci", "ci.yml", "test", Some(&blocked), Some(&entry)), Err("it builds with features".into()));
         // No entry wins over a blocked job, as in the script.
         assert_eq!(replay_env("ci", "ci.yml", "integration", Some(&blocked), None), Err("explain-red doesn't rerun ci/integration".into()));
-    }
-
-    #[test]
-    fn bisect_takes_the_middle_merge() {
-        assert_eq!(bisect_mid(-1, 3), 1);
-        assert_eq!(bisect_mid(1, 3), 2);
-        assert_eq!(bisect_mid(0, 1), 0);
     }
 
     #[test]
