@@ -461,7 +461,7 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
     let (mut red, mut unsure, mut seen) = (false, false, BTreeSet::new());
     let mut no_merge_group: Vec<&str> = Vec::new();
     let mut lenient_steps: Vec<String> = Vec::new();
-    let (mut posted, mut unknown) = (BTreeSet::new(), Vec::new());
+    let (mut posted, mut unknown, mut doubts) = (BTreeSet::new(), Vec::new(), Vec::new());
     for (file, path) in &files {
         seen.insert(file.clone());
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -481,6 +481,7 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
         lenient_steps.extend(judged.lenient_steps);
         posted.extend(judged.posted);
         unknown.extend(judged.unknown);
+        doubts.extend(judged.doubts);
     }
     for (file, jobs) in &by_file {
         if seen.contains(file) {
@@ -493,6 +494,11 @@ fn workflows(dir: &Path, required: Vec<String>, outside: &[String], merge_queue:
                 red = true;
             }
         }
+    }
+    // Where no job surely posts the check, the line below says so for all of them.
+    for (_, line) in doubts.iter().filter(|(check, _)| posted.contains(check)) {
+        eprintln!("ci-verdict workflows: {}", escaped(line));
+        unsure = true;
     }
     let mut missing = false;
     for name in required.iter().collect::<BTreeSet<_>>() {

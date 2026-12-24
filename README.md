@@ -231,8 +231,10 @@ default `ci`) — it names each way the check could fail to report, or report gr
 the workflow must run on `pull_request`, and with `--merge-queue` on `merge_group`, neither filtered by `paths:` or
 `paths-ignore:` where it is written, and a `types:` on `pull_request` must keep `opened`, `synchronize` and `reopened`; with `needs:`, the job's `if:`
 must be `always()` or `!cancelled()` (also as `${{ always() }}`), and without `needs:` it must have no `if:` at
-all, since a skipped check counts as passing; its `continue-on-error:` must be absent or `false`, also for the one job of a matrix it is judged for (below); and it must
-need every other job of the workflow, every name in its `needs:` being a job of that workflow. A job
+all, since a skipped check counts as passing; its `continue-on-error:` must be absent or `false`, also for the one job of a matrix it is judged for (below); every name in its
+`needs:` must be a job of that workflow; and it must need every other job of the workflow, except one whose failure turns a
+required check red without it: one whose every check is required, or one that another job with a required check needs. So checks that are each
+required need not need each other. Where the other job needs this one, the line says so instead of asking for a cycle. A job
 deliberately left out is listed with `--outside <workflow>:<job>` (repeatable), with its reason where it is
 left out, and so is a needed job that may fail (below); an `--outside` naming a job the workflow doesn't have is a problem itself. A workflow that posts no
 required check is left alone. Each problem is one line on stderr, `ci-verdict workflows: <problem>`, and the
@@ -261,7 +263,8 @@ a false value, so the job for `ubuntu-latest` is always made, and any other expr
 in its place, which moves those after it. A required check that only such an open job posts is exit 2.
 
 GitHub skips a job before it expands the job's matrix, and then posts one skipped check, by the
-job's `name:` as written (`${{ matrix.os }} / test`) or its id. So a matrix job that can be skipped, by its `if:`
+job's `name:` unexpanded (`${{ matrix.os }} / test`) or its id. It writes a `${{matrix.os}}` there with spaces, `${{ matrix.os }}`; how it
+writes a longer expression isn't known here, so that is taken as the file has it. So a matrix job that can be skipped, by its `if:`
 or by a failed need, is judged for that name too.
 
 A `continue-on-error: ${{ matrix.<key> }}` is judged for each job by its own value: `false` is fine, and `true` is a problem. If
@@ -291,7 +294,8 @@ a key that isn't a name in ASCII; a tag or a merge key; a comparison of texts th
 comes out empty, with spaces around it, or longer than 100 characters; or
 more than 256 jobs, GitHub's limit, more than 256 `include` or `exclude` entries, or more than 262,144 steps to
 expand it, so a crafted workflow costs little. Such a job never counts as posting a check. Where there is one,
-the line says it can't tell whether a job posts the check, and names those jobs. Exit 2 outweighs 1, and every
+the line says it can't tell whether a job posts the check, and names those jobs. If another job surely posts the check, such a job
+written with its name gets a line of its own, and exit 2, only when something would be wrong if it posts it too. Exit 2 outweighs 1, and every
 line is still printed:
 
 ```bash
