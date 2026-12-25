@@ -13,6 +13,8 @@ mod gate;
 mod kani;
 mod prs;
 mod red;
+mod stale;
+mod walltime;
 mod workflows;
 
 use std::cell::RefCell;
@@ -206,6 +208,40 @@ no workflow takes it, it can't be asked for one of the jobs, a workflow can't be
         #[arg(long, default_value = ".github/workflows")]
         dir: PathBuf,
     },
+    /// Whether a pull request is red because main was, at the commit its run tested.
+    StaleBase {
+        #[command(subcommand)]
+        command: StaleBaseCmd,
+    },
+    /// How long pull requests wait for their required check: from when a run's first job was created to the end of that one, and each
+    /// job's time in the queue and running.
+    #[command(after_help = "Exit codes: 0 there is a report; 2 GitHub or a file can't be read, or no run has the job finished.")]
+    WallTime {
+        /// The successful runs of these pull requests' head commits, instead of the newest.
+        #[arg(value_name = "PR", conflicts_with_all = ["runs", "since", "from"])]
+        pulls: Vec<u64>,
+        /// How many of the newest successful runs.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        runs: u16,
+        /// The runs created on or after this day, as YYYY-MM-DD, instead of a number of them.
+        #[arg(long, value_name = "DAY", conflicts_with = "runs")]
+        since: Option<String>,
+        /// Read `runs.json` and `jobs-<run id>.json` in this directory, saved from GitHub's answers, instead of asking.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["runs", "since", "repo", "workflow"])]
+        from: Option<PathBuf>,
+        /// OWNER/REPO. Defaults to `$GH_REPO`, else the repository of the remote `origin`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// The workflow file name.
+        #[arg(long, default_value = "ci.yml")]
+        workflow: String,
+        /// The required job, which ends the wait, by the name of its check.
+        #[arg(long, value_name = "NAME", default_value = "ci")]
+        job: String,
+        /// Print JSON, in seconds, instead of tables.
+        #[arg(long)]
+        json: bool,
+    },
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
         /// Gather the inputs of this run of main itself, with `gh` and a clone, instead of `--base` and `--log`.
@@ -275,6 +311,70 @@ no workflow takes it, it can't be asked for one of the jobs, a workflow can't be
         #[command(subcommand)]
         command: ExplainIssueCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum StaleBaseCmd {
+    /// In the required job of a pull request's run: note the commit of main the run tested, and say of each failed job, in the
+    /// job summary, whether main was red the same way there or is now.
+    #[command(after_help = "Exit codes: 0 it said so, whatever it found; 2 it can't tell what the run tested, or GitHub can't be read.")]
+    Explain {
+        /// The commit the run is for: GitHub's merge of the pull request. Defaults to `$SHA`, else `$GITHUB_SHA`.
+        #[arg(long)]
+        sha: Option<String>,
+        /// The commit of main the run tested, where `--sha` is no merge. Defaults to `$BASE_SHA`.
+        #[arg(long)]
+        base: Option<String>,
+        /// The id of this run. Defaults to `$RUN_ID`, else `$GITHUB_RUN_ID`.
+        #[arg(long, value_name = "ID")]
+        run: Option<String>,
+        #[command(flatten)]
+        shared: StaleBaseShared,
+    },
+    /// After main went green again: update the branch of each open pull request whose last run tested a commit main was red at
+    /// and failed the same way. Where the branch can't be updated (a fork, a conflict), comment.
+    #[command(after_help = "Writes with the token in `$WRITE_TOKEN`, else with the one `gh` has. A push made with a workflow's \
+own GITHUB_TOKEN starts no CI, so give an App's token, or --comment-only. Exit codes: 0 every pull request was judged, and \
+updated or told where that helps; 2 one couldn't be, or GitHub can't be read.")]
+    Refresh {
+        /// The id of main's green run. Defaults to `$RUN_ID`, else main's newest finished run.
+        #[arg(long, value_name = "ID")]
+        run: Option<String>,
+        /// Only print what it would do. Also with `$DRY_RUN` set to 1.
+        #[arg(long)]
+        dry_run: bool,
+        /// Comment, and update no branch. Also with `$COMMENT_ONLY` set to 1.
+        #[arg(long)]
+        comment_only: bool,
+        #[command(flatten)]
+        shared: StaleBaseShared,
+    },
+    /// In the job that ran nextest: print an `::error` line for each of the first ten failed tests of its `JUnit` report, for
+    /// `explain` and `refresh` to compare.
+    #[command(after_help = "Exit codes: 0 the report was read, whether or not a test failed; 2 it is missing, cut short or has no \
+test in it.")]
+    FailedTests {
+        /// The report.
+        #[arg(default_value = "target/nextest/ci/junit.xml")]
+        junit: PathBuf,
+    },
+}
+
+/// The flags `stale-base explain` and `refresh` share.
+#[derive(Args)]
+struct StaleBaseShared {
+    /// OWNER/REPO. Defaults to `$REPO`, else `$GITHUB_REPOSITORY`.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The workflow file name. Defaults to `$WORKFLOW`, else `ci.yml`.
+    #[arg(long)]
+    workflow: Option<String>,
+    /// The branch the pull requests are for. Defaults to `$BRANCH`, else `main`.
+    #[arg(long)]
+    branch: Option<String>,
+    /// The job that only reports the others, by the name of its check: the one `explain` runs in.
+    #[arg(long, value_name = "NAME", default_value = "ci")]
+    job: String,
 }
 
 #[derive(Subcommand)]
@@ -471,6 +571,14 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
         Cmd::Dispatch { event, jobs, at, list, repo, dir } => {
             let request = event.zip(jobs).filter(|_| !list);
             dispatch_cmd(request.as_ref().map(|(event, jobs)| (event.as_str(), jobs.as_str())), at, repo, &dir)
+        }
+        Cmd::StaleBase { command } => stale_base_cmd(command),
+        Cmd::WallTime { pulls, runs, since, from, repo, workflow, job, json } => {
+            let found = match from {
+                Some(dir) => saved_runs(&dir)?,
+                None => live_runs(&repo_or_origin(repo)?, &workflow, &pulls, usize::from(runs), since.as_deref())?,
+            };
+            wall_time_cmd(&found, &job, json)
         }
         Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
@@ -2234,16 +2342,132 @@ fn dispatch_cmd(request: Option<(&str, &str)>, at: String, repo: Option<String>,
     // GitHub checks out no short name of a commit.
     let short = (7..40).contains(&at.len()) && at.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     let at = if short { commit(Path::new("."), &at).unwrap_or(at) } else { at };
-    let repo = match flag_or_env(repo, "GH_REPO") {
-        Some(repo) => repo,
-        None => origin_repo(&git_out(Path::new("."), &["remote", "get-url", "origin"]).context("no --repo, no $GH_REPO")?)?,
-    };
-    ensure!(is_repo(&repo), "`{}` is not OWNER/REPO", escaped(&repo));
+    let repo = repo_or_origin(repo)?;
     fetch::dispatch(&repo, event, jobs, &at)?;
     let server = flag_or_env(None, "GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
     println!("dispatched {event} jobs={jobs} ref={} on {repo}", escaped(&at));
     println!("runs: {server}/{repo}/actions?query=event%3Arepository_dispatch");
     Ok(ExitCode::SUCCESS)
+}
+
+/// `stale-base`: `src/stale.rs` judges, and `gh` reads and writes.
+fn stale_base_cmd(command: StaleBaseCmd) -> anyhow::Result<ExitCode> {
+    let github = |shared: StaleBaseShared, token: Option<String>| {
+        let repo = gate_value(shared.repo, &["REPO", "GITHUB_REPOSITORY"]).context("missing --repo ($REPO, $GITHUB_REPOSITORY)")?;
+        ensure!(is_repo(&repo), "`{}` is not OWNER/REPO", escaped(&repo));
+        let workflow = gate_value(shared.workflow, &["WORKFLOW"]).unwrap_or_else(|| "ci.yml".to_owned());
+        let branch = gate_value(shared.branch, &["BRANCH"]).unwrap_or_else(|| "main".to_owned());
+        anyhow::Ok((fetch::Stale { repo, workflow, branch, token }, shared.job))
+    };
+    let run_id = |id: String| id.trim().parse::<u64>().with_context(|| format!("`{}` is not a run id", escaped(&id)));
+    let set = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");
+    match command {
+        StaleBaseCmd::Explain { sha, base, run, shared } => {
+            let sha = gate_value(sha, &["SHA", "GITHUB_SHA"]).context("missing --sha ($SHA, $GITHUB_SHA)")?;
+            let run = run_id(gate_value(run, &["RUN_ID", "GITHUB_RUN_ID"]).context("missing --run ($RUN_ID, $GITHUB_RUN_ID)")?)?;
+            let (github, job) = github(shared, None)?;
+            let base = stale::tested_base(&github, &sha, gate_value(base, &["BASE_SHA"]).as_deref())?;
+            // First, so that `refresh` has it when the rest can't be read.
+            print!("{}", stale::notice(&base));
+            let text = stale::explain(&github, run, &base, &job)?;
+            if !text.is_empty() {
+                let summary = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()).map(PathBuf::from);
+                append_summary(&text, summary.as_deref())?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        StaleBaseCmd::Refresh { run, dry_run, comment_only, shared } => {
+            let run = gate_value(run, &["RUN_ID"]).map(run_id).transpose()?;
+            let (github, job) = github(shared, gate_value(None, &["WRITE_TOKEN"]))?;
+            let mode = stale::Mode { dry: dry_run || set("DRY_RUN"), comment_only: comment_only || set("COMMENT_ONLY") };
+            let refreshed = stale::refresh(&github, run, &job, mode)?;
+            for line in &refreshed.lines {
+                println!("{line}");
+            }
+            Ok(if refreshed.failed { ExitCode::from(2) } else { ExitCode::SUCCESS })
+        }
+        StaleBaseCmd::FailedTests { junit } => {
+            let text = std::fs::read_to_string(&junit).with_context(|| format!("read {}", junit.display()))?;
+            let tests = flaky::failed(&text).with_context(|| format!("{}", junit.display()))?;
+            print!("{}", if tests.is_empty() { "no failed tests\n".to_owned() } else { stale::annotations(&tests) });
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+type RunJobs = (walltime::Run, Vec<walltime::Job>);
+
+/// The runs in `dir`, saved from GitHub's answers.
+fn saved_runs(dir: &Path) -> anyhow::Result<Vec<RunJobs>> {
+    fn read<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Vec<T>> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        walltime::listed(&text).with_context(|| format!("{}", path.display()))
+    }
+    let runs = read::<walltime::Run>(&dir.join("runs.json"))?;
+    runs.into_iter().map(|run| read(&dir.join(format!("jobs-{}.json", run.id))).map(|jobs| (run, jobs))).collect()
+}
+
+/// The successful runs of `pulls`, or the newest `limit`, or all `since` a day, with their jobs.
+fn live_runs(repo: &str, workflow: &str, pulls: &[u64], limit: usize, since: Option<&str>) -> anyhow::Result<Vec<RunJobs>> {
+    const LISTED: usize = 1000;
+    let mut runs = Vec::new();
+    if let Some(day) = since {
+        walltime::seconds(&format!("{day}T00:00:00Z")).with_context(|| format!("--since {}: not a day like 2026-12-01", escaped(day)))?;
+        runs = fetch::pull_request_runs(repo, workflow, &format!("&created=%3E%3D{day}"), LISTED)?;
+        if runs.len() == LISTED {
+            eprintln!("ci-verdict wall-time: only the newest {LISTED} runs since {day}: GitHub lists no more");
+        }
+    } else if pulls.is_empty() {
+        runs = fetch::pull_request_runs(repo, workflow, "", limit)?;
+    }
+    for &pull in pulls {
+        let head = fetch::pull_head(repo, pull)?;
+        let found = fetch::pull_request_runs(repo, workflow, &format!("&head_sha={head}"), LISTED)?;
+        if found.is_empty() {
+            eprintln!("ci-verdict wall-time: #{pull} has no successful run of {} at its head", escaped(workflow));
+        }
+        runs.extend(found);
+    }
+    // One `gh` for each run, eight at a time.
+    let mut jobs = Vec::with_capacity(runs.len());
+    for some in runs.chunks(8) {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = some.iter().map(|run| scope.spawn(|| fetch::job_times(repo, run.id))).collect();
+            for answer in asked {
+                jobs.push(answer.join().map_err(|_| anyhow::anyhow!("reading the jobs of a run ended early"))??);
+            }
+            anyhow::Ok(())
+        })?;
+    }
+    Ok(runs.into_iter().zip(jobs).collect())
+}
+
+/// `wall-time`: the report of `runs`, whose job `last` ends the wait. One without it finished is left out, which is said.
+fn wall_time_cmd(runs: &[RunJobs], last: &str, json: bool) -> anyhow::Result<ExitCode> {
+    let mut reports = Vec::new();
+    for (run, jobs) in runs {
+        match walltime::report(run, jobs, last).with_context(|| format!("run {}", run.id))? {
+            Some(report) => reports.push(report),
+            None => eprintln!("ci-verdict wall-time: run {} is left out: it has no finished job {}", run.id, escaped(last)),
+        }
+    }
+    ensure!(!reports.is_empty(), "no run with a finished job {}", escaped(last));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&walltime::as_json(&reports))?);
+    } else {
+        print!("{}", walltime::table(&reports));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The repository to ask GitHub about: the flag, else `$GH_REPO`, else the remote `origin`.
+fn repo_or_origin(repo: Option<String>) -> anyhow::Result<String> {
+    let repo = match flag_or_env(repo, "GH_REPO") {
+        Some(repo) => repo,
+        None => origin_repo(&git_out(Path::new("."), &["remote", "get-url", "origin"]).context("no --repo, no $GH_REPO")?)?,
+    };
+    ensure!(is_repo(&repo), "`{}` is not OWNER/REPO", escaped(&repo));
+    Ok(repo)
 }
 
 /// Whether `repo` is written as `OWNER/REPO`.
