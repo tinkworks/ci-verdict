@@ -1848,6 +1848,34 @@ fn workflows_asks_for_merge_group_only_with_a_merge_queue() {
     }
 }
 
+/// rust-build's `dispatch.test.sh`, for its two workflows: one takes the dispatch and calls the other, so no run of some jobs
+/// posts `ci`. The exit code says when one does.
+#[test]
+fn workflows_finds_a_dispatch_that_posts_the_required_check_only_when_asked() {
+    let caller =
+        "on:\n  workflow_dispatch:\n  repository_dispatch:\n    types: [ci]\njobs:\n  dispatch:\n    uses: ./.github/workflows/ci.yml\n";
+    let itself = CI_SHAPE.replace("  merge_group:\n", "  merge_group:\n  workflow_dispatch:\n");
+    assert_ne!(itself, CI_SHAPE);
+    let open = "on: workflow_dispatch\njobs:\n  t:\n    name: ${{ inputs.name }}\n    runs-on: x\n";
+    for (name, files, code, says) in [
+        ("called", [("ci.yml", CI_SHAPE), ("ci-dispatch.yml", caller)], 0, ""),
+        ("itself", [("ci.yml", &itself), ("ci-dispatch.yml", caller)], 1, "ci.yml runs on workflow_dispatch, and its job ci posts"),
+        (
+            "open",
+            [("ci.yml", CI_SHAPE), ("open.yml", open)],
+            2,
+            "open.yml runs on workflow_dispatch, and it can't be told whether its job t",
+        ),
+    ] {
+        let dir = workflows_dir(&format!("workflows_dispatch_{name}"), &files);
+        let base = ["workflows", "--merge-queue", "--dir", dir.to_str().expect("path")];
+        assert_eq!(ci_verdict_err(&dir, &base), (Some(0), String::new(), String::new()), "{name}");
+        let (got, out, err) = ci_verdict_err(&dir, &[&base[..], &["--no-dispatch"]].concat());
+        assert_eq!((got, out.as_str(), err.lines().count()), (Some(code), "", usize::from(code != 0)), "{name}: {err}");
+        assert!(err.contains(says), "{name}: {err}");
+    }
+}
+
 /// #104: exit 0, 1 or 2 by the value that the matrix gives the job with the required check.
 #[test]
 fn workflows_judges_continue_on_error_by_the_matrix_value() {

@@ -339,23 +339,70 @@ pub(crate) fn add_posters(file: &str, text: &str, required: &[String], posters: 
     let docs = one_workflow(file, text)?;
     let (jobs, _) = jobs_of(file, text, &entries_of(file, &docs[0], "the workflow")?, required)?;
     for job in &jobs {
-        let skippable = job.checks.as_ref().is_some_and(|checks| !checks.contains(&job.check)) && can_skip(file, job)?;
         for name in required.iter().collect::<BTreeSet<_>>() {
+            let of_job = count(file, job, name)?;
             let count = posters.0.entry(name.clone()).or_default();
-            match &job.checks {
-                Some(checks) => {
-                    let times = job.every.iter().filter(|check| *check == name).count();
-                    *(if checks.contains(name) { &mut count.surely } else { &mut count.maybe }) += times;
-                    count.maybe += job.every.iter().filter(|check| *check != name && may_be_same(check, name)).count();
-                    // When it is skipped, a matrix job posts its name unexpanded instead.
-                    count.maybe += usize::from(skippable && job.unexpanded.iter().any(|written| may_be_same(written, name)));
-                    count.maybe += usize::from(job.check.trim().is_empty() && may_post(job, name));
-                }
-                None => count.maybe += usize::from(may_post(job, name)),
-            }
+            count.surely += of_job.surely;
+            count.maybe += of_job.maybe;
         }
     }
     Ok(())
+}
+
+/// How many times `job` posts the check `name`.
+fn count(file: &str, job: &Job<'_>, name: &str) -> anyhow::Result<Count> {
+    let mut count = Count::default();
+    let Some(checks) = &job.checks else {
+        count.maybe = usize::from(may_post(job, name));
+        return Ok(count);
+    };
+    let times = job.every.iter().filter(|check| *check == name).count();
+    *(if checks.iter().any(|check| check == name) { &mut count.surely } else { &mut count.maybe }) += times;
+    count.maybe += job.every.iter().filter(|check| *check != name && may_be_same(check, name)).count();
+    // When it is skipped, a matrix job posts its name unexpanded instead.
+    let skippable = !checks.contains(&job.check) && can_skip(file, job)?;
+    count.maybe += usize::from(skippable && job.unexpanded.iter().any(|written| may_be_same(written, name)));
+    count.maybe += usize::from(job.check.trim().is_empty() && may_post(job, name));
+    Ok(count)
+}
+
+/// The jobs of a workflow that a dispatch starts which post a required check, one line each, and those that may.
+#[derive(Debug, Default)]
+pub(crate) struct Dispatched {
+    pub(crate) problems: Vec<String>,
+    /// Never a pass.
+    pub(crate) unsure: Vec<String>,
+}
+
+/// Which jobs of the workflow `text` post one of the `required` checks in a run that a dispatch starts. Such a run can be asked
+/// for some jobs only, and its check then says nothing of the others. An `if:` that leaves the job out changes nothing: GitHub
+/// posts the check of a skipped job too, and takes it for a pass.
+pub(crate) fn dispatched(file: &str, text: &str, required: &[String]) -> anyhow::Result<Dispatched> {
+    let mut found = Dispatched::default();
+    let docs = one_workflow(file, text)?;
+    let top = entries_of(file, &docs[0], "the workflow")?;
+    let events: Vec<String> = events_of(file, &top)?.into_iter().map(|(name, _)| name).filter(|name| name.ends_with("_dispatch")).collect();
+    if events.is_empty() {
+        return Ok(found);
+    }
+    let events = events.join(" and ");
+    for job in &jobs_of(file, text, &top, required)?.0 {
+        for name in required.iter().collect::<BTreeSet<_>>() {
+            let count = count(file, job, name)?;
+            if count.surely > 0 {
+                found.problems.push(format!(
+                    "{file} runs on {events}, and its job {} posts the required check {name}: a run of only some jobs can turn it green. Dispatch a workflow that calls this one instead, so that the check has another name",
+                    job.id
+                ));
+            } else if count.maybe > 0 {
+                found.unsure.push(format!(
+                    "{file} runs on {events}, and it can't be told whether its job {} posts the required check {name} there",
+                    job.id
+                ));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A part of a check's name.
@@ -3444,6 +3491,50 @@ jobs:
     fn judged(text: &str, required: &[&str], merge_queue: bool) -> Judged {
         let required: Vec<String> = required.iter().map(|s| (*s).to_owned()).collect();
         problems("w.yml", text, &required, &[], merge_queue).expect("a workflow that can be read")
+    }
+
+    /// rust-build's `dispatch.test.sh`: a run of some jobs must not post the check that a pull request needs.
+    #[test]
+    fn a_dispatched_run_must_not_post_a_required_check() {
+        let of = |on: &str, jobs: &str, required: &str| {
+            let text = format!("on: {on}\njobs:\n{jobs}");
+            dispatched("w.yml", &text, &[required.to_owned()]).expect("a workflow that can be read")
+        };
+        let ci = "  ci:\n    runs-on: x\n";
+        for on in [
+            "workflow_dispatch",
+            "[pull_request, repository_dispatch]",
+            "{pull_request: , workflow_dispatch: {inputs: {job: {type: string}}}}",
+            "{repository_dispatch: {types: [ci]}}",
+        ] {
+            let found = of(on, ci, "ci");
+            assert!(found.unsure.is_empty() && found.problems.len() == 1, "{on}: {found:?}");
+            has(&found.problems, "its job ci posts the required check ci");
+        }
+        let clean = |found: Dispatched| found.problems.is_empty() && found.unsure.is_empty();
+        // No dispatch starts these: a called workflow is judged by the names of its caller.
+        assert!(clean(of("[pull_request, merge_group, push, workflow_call, schedule]", ci, "ci")));
+        assert!(clean(of("workflow_dispatch", ci, "other")));
+        // GitHub posts the check of a skipped job too, so an `if:` doesn't help.
+        let skipped = "  ci:\n    if: github.event_name != 'workflow_dispatch'\n    runs-on: x\n";
+        assert_eq!(of("workflow_dispatch", skipped, "ci").problems.len(), 1);
+        // By its name, not its id, and by those of a matrix.
+        let named = "  a:\n    name: ci\n    runs-on: x\n  ci:\n    name: b\n    runs-on: x\n";
+        let found = of("workflow_dispatch", named, "ci");
+        assert!(found.problems.len() == 1 && found.problems[0].contains("its job a posts"), "{found:?}");
+        let matrix = "  t:\n    strategy: {matrix: {os: [a, b]}}\n    runs-on: x\n";
+        assert_eq!(of("workflow_dispatch", matrix, "t (b)").problems.len(), 1);
+        assert!(clean(of("workflow_dispatch", matrix, "t (c)")));
+        // The caller's checks are `dispatch / <job>`, so `ci` is safe, and one of those can't be told.
+        let calls = "  dispatch:\n    uses: ./.github/workflows/ci.yml\n";
+        assert!(clean(of("workflow_dispatch", calls, "ci")));
+        // What only GitHub knows is never a pass.
+        let open = "  t:\n    name: ${{ inputs.name }}\n    runs-on: x\n";
+        for (jobs, required) in [(calls, "dispatch / ci"), (open, "ci"), ("  CI:\n    runs-on: x\n", "ci")] {
+            let found = of("workflow_dispatch", jobs, required);
+            assert!(found.problems.is_empty() && found.unsure.len() == 1, "{required}: {found:?}");
+        }
+        assert!(dispatched("w.yml", "on: {workflow_dispatch: *gone}\njobs: {}", &[]).is_err());
     }
 
     /// #95: only a merge queue needs `merge_group`, and the workflow can't say whether there is one.

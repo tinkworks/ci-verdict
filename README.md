@@ -287,6 +287,11 @@ on `merge_group` never comes there, so the queue can't merge. The command reads 
 a queue. So without the option such a workflow is no problem, and one line on stderr that starts with
 `ci-verdict workflows: not checked: merge_group` names it. It changes no exit code, and it isn't printed when a workflow can't be read.
 
+Give `--no-dispatch` when a `workflow_dispatch` or `repository_dispatch` can be asked for some jobs only. A dispatched run that
+posts the required check can turn it green without the others, so each job that posts one in a workflow with such a trigger is a
+problem, whatever its `if:`, as a skipped check counts as passing. Put the trigger in a workflow that calls the other
+(`uses: ./.github/workflows/ci.yml`): its checks are then named `<caller> / <job>`. A job whose check only GitHub knows is exit 2.
+
 A job with a `strategy:` matrix posts one check for each job the matrix makes, and is judged for each of them
 that is required. The command makes them as GitHub's runner does: every combination of the values of the
 matrix's lists, less each that an `exclude` entry matches (in part is enough); an `include` entry adds its other
@@ -414,7 +419,7 @@ ci-verdict stale-base refresh --dry-run     # after main went green again: the p
   cut short or without a test is exit 2.
 - `explain` prints the commit of main that the run tested as a `tested base` notice. For each failed job it then says, in the job
   summary, whether main was red the same way there, is red now, or neither. The commit is the first parent of `--sha` (`$SHA`, else
-  `$GITHUB_SHA`), or `--base` (`$BASE_SHA`) when that is no merge; the run is `--run` (`$RUN_ID`, else `$GITHUB_RUN_ID`).
+  `$GITHUB_SHA`), or `--base` (`$BASE_SHA`) when that is no merge; if GitHub can't be asked, it is exit 2, as `--base` may be older; the run is `--run` (`$RUN_ID`, else `$GITHUB_RUN_ID`).
 - `refresh` runs after main's green run `--run` (`$RUN_ID`, else the newest finished one). Where main was red before it, it updates
   the branch of each open pull request whose last run tested a commit main was red at and failed the same way. A fork's branch, or
   one that GitHub won't update, gets a comment instead, once for each fix. It writes with the token in `$WRITE_TOKEN`, else the one

@@ -217,13 +217,14 @@ pub(crate) fn notice(base: &str) -> String {
 }
 
 /// The commit of main that a run at `sha` tested. That is the merge of main, its first parent, and the pull request; for any
-/// other commit it is `fallback`.
+/// other commit it is `fallback`. A commit that can't be read is an error, `fallback` or not: it may be a merge of a newer main,
+/// and `refresh` takes the notice of the wrong commit for what the run tested.
 pub(crate) fn tested_base(github: &impl GitHub, sha: &str, fallback: Option<&str>) -> anyhow::Result<String> {
-    let base = match (github.parents(sha), fallback) {
-        (Ok(parents), _) if parents.len() == 2 => parents[0].sha.clone(),
-        (_, Some(fallback)) => fallback.to_owned(),
-        (Ok(_), None) => anyhow::bail!("{} is not the merge of a pull request, and there is no --base", crate::escaped(sha)),
-        (Err(e), None) => return Err(e),
+    let parents = github.parents(sha)?;
+    let base = match fallback {
+        _ if parents.len() == 2 => parents[0].sha.clone(),
+        Some(fallback) => fallback.to_owned(),
+        None => anyhow::bail!("{} is not the merge of a pull request, and there is no --base", crate::escaped(sha)),
     };
     ensure!(is_sha(&base), "`{}` is not the full name of a commit", crate::escaped(&base));
     Ok(base)
