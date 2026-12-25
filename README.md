@@ -390,9 +390,10 @@ The events and the jobs come from the workflows of the checkout (`--dir`), so th
 default branch. The payload is `jobs` and `ref`, and a workflow must read `github.event.client_payload.ref`. Its jobs, or their
 steps, pick themselves by an `if:` that has
 `contains(format(',{0},', github.event.client_payload.jobs), ',lint,')`, or `format(',{0},', matrix.id)` in place of `',lint,'`,
-and that looks for `'all'` too. The `if:` can be in a workflow of the same repository that the job calls with an input. A job no
+and that has `github.event.client_payload.jobs == 'all'` too. The `if:` can be in a workflow of the same repository that the job calls with an input. A job no
 workflow knows is exit 2 and nothing is sent, as that run would skip everything and be green. Where the jobs are picked in another
-way, `dispatch` sends the event and says on stderr that it can't tell. Exit 0 means that GitHub took the event, not that the run
+way, `dispatch` sends the event, for `all` too, and says on stderr that it can't tell. It doesn't look at `needs:`: GitHub skips a
+job whose needed job was skipped, unless its `if:` has `!cancelled()` or `always()`, so ask for both. Exit 0 means that GitHub took the event, not that the run
 passed. The repository is `--repo`, else `$GH_REPO`, else the remote `origin`.
 
 `main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as

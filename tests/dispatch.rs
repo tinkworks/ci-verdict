@@ -136,6 +136,18 @@ fn what_no_workflow_would_run_is_not_sent() {
 }
 
 #[test]
+fn a_doubt_is_said_when_the_event_is_sent() {
+    let root = repo("doubt");
+    let ci = STRESS.replace("stress", "ci").replace("steps:", "if: github.event.client_payload.jobs == 'lint'\n    steps:");
+    std::fs::write(root.join(".github/workflows/ci.yml"), ci).expect("write");
+    for (jobs, says) in [("all", "can't tell whether ci runs every job for all: "), ("test", "can't tell whether ci has test: ")] {
+        let ran = run(&root, &["ci", jobs], &[]);
+        assert_eq!((ran.code, ran.sent), (Some(0), sent("o/r", "ci", jobs, "main")), "{}", ran.err);
+        assert!(ran.err.starts_with(&format!("ci-verdict dispatch: {says}ci.yml job ci ")), "{}", ran.err);
+    }
+}
+
+#[test]
 fn an_event_github_refuses_is_an_error() {
     let root = repo("github_refuses");
     std::fs::write(root.join("refuse"), "").expect("write");

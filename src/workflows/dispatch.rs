@@ -97,7 +97,7 @@ impl Table {
             if !takes.not_all {
                 jobs.push("all".to_owned());
             }
-            let more = if takes.open.is_some() { " (and others that can't be told)" } else { "" };
+            let more = takes.open.as_ref().map_or_default(|why| format!(" (can't tell for sure: {why})"));
             format!("{event} {}{more}", jobs.join(","))
         };
         self.events.iter().map(line).collect()
@@ -117,7 +117,7 @@ impl Table {
         ensure!(asked.iter().all(|name| is_name(name)), "jobs: names separated by commas, without spaces, or all");
         if asked == ["all"] {
             ensure!(!takes.not_all, "{event} has a job that all doesn't run: use {}", takes.names.join(","));
-            return Ok(None);
+            return Ok(takes.open.as_ref().map(|why| format!("can't tell whether {event} runs every job for all: {why}")));
         }
         ensure!(!asked.contains(&"all"), "jobs: all goes alone");
         ensure!(!takes.whole(), "{event} runs whole: jobs must be all");
@@ -238,13 +238,13 @@ impl Reader<'_> {
         let Yaml::Value(Scalar::String(text)) = plain(node) else {
             return self.open(format!("{what} has an if: that can't be read"));
         };
-        let Some(names) = names_in(text, matrix) else {
+        let Some((names, all)) = names_in(text, matrix) else {
             return self.open(format!("{what} picks them by an if: that isn't read here"));
         };
         for name in &names {
             add(&mut self.takes.names, name);
         }
-        self.takes.not_all |= !text.contains("'all'");
+        self.takes.not_all |= !all;
     }
 
     fn open(&mut self, why: String) {
@@ -252,21 +252,38 @@ impl Reader<'_> {
     }
 }
 
-/// The names that the condition `text` looks for among the jobs asked for, or `None` when one of its `contains(` has
-/// neither shape.
-fn names_in(text: &str, matrix: Option<&Matrix>) -> Option<Vec<String>> {
+/// The names that the condition `text` looks for among the jobs asked for, and whether it looks for `all` too. `None` when
+/// it isn't read here: one of its `contains(` has neither shape, or being asked for may be what skips the job.
+fn names_in(text: &str, matrix: Option<&Matrix>) -> Option<(Vec<String>, bool)> {
     // What is between quotes is every second piece.
     let pieces: Vec<&str> = text.split('\'').collect();
-    let (mut names, mut found) = (Vec::new(), 0);
+    let code = pieces.iter().step_by(2).copied().collect::<Vec<_>>().join("''").to_ascii_lowercase();
+    let negated = |rest: &str| rest.trim_start().starts_with("contains") || rest.trim_start().starts_with('(');
+    if code.split('!').skip(1).any(negated) || code.contains("false") {
+        return None;
+    }
+    let (mut names, mut all, mut found) = (Vec::new(), false, 0);
     for (i, quoted) in pieces.iter().enumerate().skip(1).step_by(2) {
+        let (before, after) = (pieces[i - 1].trim_end(), pieces.get(i + 1)?.trim_start());
+        if *quoted == "all" {
+            if before.ends_with("!=") || after.starts_with("!=") {
+                return None;
+            }
+            // The one in `jobs || 'all'` only stands in for jobs that aren't given.
+            all |= before.ends_with("==") || after.starts_with("==");
+            continue;
+        }
         let Some(inner) = quoted.strip_prefix(',').and_then(|rest| rest.strip_suffix(',')) else {
             continue;
         };
-        if is_name(inner) {
+        if inner == "all" {
+            all = true;
+            found += 1;
+        } else if is_name(inner) {
             names.push(inner.to_owned());
             found += 1;
         } else if inner == "{0}"
-            && let Some((argument, _)) = pieces.get(i + 1)?.trim_start().strip_prefix(',')?.split_once(')')
+            && let Some((argument, _)) = after.strip_prefix(',')?.split_once(')')
             && matrix_key(argument.trim()).is_some()
         {
             let (matrix, template) = (matrix?, format!("${{{{ {} }}}}", argument.trim()));
@@ -276,7 +293,9 @@ fn names_in(text: &str, matrix: Option<&Matrix>) -> Option<Vec<String>> {
             found += 1;
         }
     }
-    (found > 0 && found == text.to_ascii_lowercase().matches("contains(").count()).then_some(names)
+    // Without a name it has to be only `jobs == 'all'`: any other text it compares may be a job.
+    let only_all = all && pieces.iter().skip(1).step_by(2).all(|quoted| *quoted == "all");
+    ((found > 0 || only_all) && found == code.matches("contains(").count()).then_some((names, all))
 }
 
 /// Whether anything written under `node` looks at the jobs asked for: the payload's, or one of `inputs`.
@@ -413,7 +432,7 @@ mod tests {
         assert_eq!(refused(&read, "hosts", "linux"), "hosts can't be asked for linux: use macos,windows or all");
         // The values come from a job that hasn't run.
         let read = table(&[("hosts.yml", &hosts("{id: '${{ fromJSON(needs.route.outputs.ids) }}'}"))]);
-        assert_eq!(read.lines(), ["hosts all (and others that can't be told)"]);
+        assert_eq!(read.lines(), ["hosts all (can't tell for sure: hosts.yml job test picks them by an if: that isn't read here)"]);
         let doubt = read.check("hosts", "linux").expect("sent").expect("a doubt");
         assert_eq!(doubt, "can't tell whether hosts has linux: hosts.yml job test picks them by an if: that isn't read here");
     }
@@ -433,11 +452,20 @@ mod tests {
             "if: github.event.client_payload.jobs == 'a'",
             "if: contains(github.event.client_payload.jobs, 'a')",
             "if: contains(format(',{0},', github.event.client_payload.jobs), ',a,') || contains(github.event.client_payload.jobs, vars.X)",
+            "if: github.event.client_payload.jobs != 'all'",
+            // Asking for `a`, or for all, is what skips it.
+            "if: \"!contains(format(',{0},', github.event.client_payload.jobs), ',a,') || github.event.client_payload.jobs == 'all'\"",
+            "if: \"! (contains(format(',{0},', github.event.client_payload.jobs), ',a,'))\"",
+            "if: contains(format(',{0},', github.event.client_payload.jobs), ',a,') == false",
             "env: {JOBS: '${{ github.event.client_payload.jobs }}'}",
             "env: {JOBS: '${{ GitHub.Event.Client_Payload.Jobs }}'}",
         ] {
             let read = table(&[("ci.yml", &job(extra))]);
             assert!(read.check("ci", "b").expect(extra).is_some(), "{extra}");
+            // The job may not look for `all` either.
+            let doubt = read.check("ci", "all").expect(extra).expect(extra);
+            assert!(doubt.starts_with("can't tell whether ci runs every job for all: ci.yml job a "), "{extra}: {doubt}");
+            assert!(read.lines()[0].starts_with("ci all (can't tell for sure: "), "{extra}");
         }
         // One that only shows them picks none.
         let read = table(&[("ci.yml", &job("name: a ${{ github.event.client_payload.jobs }}"))]);
@@ -446,11 +474,33 @@ mod tests {
 
     #[test]
     fn all_is_refused_where_a_job_does_not_look_for_it() {
-        let ci =
-            takes("ci", &format!("  a:\n    if: contains(format(',{{0}},', github.event.client_payload.jobs), ',a,')\n    {CHECKOUT}\n"));
+        let ci = |jobs: &str, more: &str| {
+            takes("ci", &format!("  a:\n    if: contains(format(',{{0}},', {jobs}), ',a,'){more}\n    {CHECKOUT}\n"))
+        };
+        let asked = "github.event.client_payload.jobs";
+        // An `all` that stands in for jobs that aren't given is not looked for.
+        for jobs in [asked, "github.event.client_payload.jobs || 'all'"] {
+            let read = table(&[("ci.yml", &ci(jobs, ""))]);
+            assert_eq!(read.lines(), ["ci a"], "{jobs}");
+            assert_eq!(refused(&read, "ci", "all"), "ci has a job that all doesn't run: use a", "{jobs}");
+        }
+        for more in [
+            " || github.event.client_payload.jobs == 'all'",
+            " || 'all' == github.event.client_payload.jobs",
+            " || contains(format(',{0},', github.event.client_payload.jobs), ',all,')",
+            " && !cancelled() || github.event.client_payload.jobs == 'all'",
+        ] {
+            let read = table(&[("ci.yml", &ci(asked, more))]);
+            assert_eq!(read.lines(), ["ci a,all"], "{more}");
+            assert_eq!(read.check("ci", "all").expect(more), None);
+        }
+    }
+
+    #[test]
+    fn a_job_that_looks_only_for_all_adds_no_name() {
+        let ci = takes("ci", &format!("  a:\n    if: github.event.client_payload.jobs == 'all'\n    {CHECKOUT}\n"));
         let read = table(&[("ci.yml", &ci)]);
-        assert_eq!(read.lines(), ["ci a"]);
-        assert_eq!(refused(&read, "ci", "all"), "ci has a job that all doesn't run: use a");
+        assert_eq!((read.lines(), read.check("ci", "all").expect("sent")), (vec!["ci all".to_owned()], None));
     }
 
     #[test]
