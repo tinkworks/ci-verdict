@@ -2720,6 +2720,60 @@ fn explain_reruns_a_step_with_its_own_env_or_not_at_all() {
     );
 }
 
+/// #128: a merge that changed what the failed step runs with was cleared, as the check then fails at the green commit too.
+#[cfg(unix)]
+#[test]
+fn explain_blames_nothing_outside_when_a_merge_changed_how_the_step_runs() {
+    let world = explain_world("explain_step_changed");
+    write(&world.root, "ci-verdict.toml", "[check.rust]\npaths = ['**/*.rs']\n[[replay]]\njob = 'ci/test'\ncopy = ['LEVEL']\n");
+    let script = "#!/bin/sh\nif [ \"$MODE$LEVEL$1\" != laxlow ]; then echo 'error: strict'; exit 1; fi\n";
+    write(&world.root, "scripts/check.sh", script);
+    let path = world.root.join("scripts/check.sh");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    std::fs::write(world.fake.join("log-11"), "error: strict\n").expect("write");
+    let lax = "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      LEVEL: low\n    steps:\n      - uses: actions/checkout@v1\n      - run: scripts/check.sh\n        env:\n          MODE: lax\n";
+    let job = |step: &str| {
+        format!(
+            r#"{{"id":11,"name":"test","conclusion":"failure","labels":["ubuntu-latest"],"steps":[{{"name":"{step}","conclusion":"failure"}}]}}"#
+        )
+    };
+    let file = ".github/workflows/ci.yml";
+    let checkout = lax.replace("checkout@v1", "checkout@v2");
+    // The step's own variable, its job's, and its command.
+    for (from, to, step) in [
+        ("MODE: lax", "MODE: strict", "Run scripts/check.sh"),
+        ("LEVEL: low", "LEVEL: high", "Run scripts/check.sh"),
+        ("check.sh\n", "check.sh all\n", "Run scripts/check.sh all"),
+    ] {
+        let strict = checkout.replace(from, to);
+        let ids = explain_history(
+            &world,
+            &[
+                ("green", &[(file, lax)]),
+                ("Bump checkout (#1)", &[(file, &checkout)]),
+                ("Be strict (#2)", &[(file, &strict)]),
+                ("Fine (#3)", &[("one", to)]),
+            ],
+            &job(step),
+        );
+        let (code, out, err) = explain_one(&world, &[]);
+        assert_eq!(code, Some(0), "{to}: {out}{err}");
+        assert!(out.contains("**This can't tell**") && !out.contains("No merge is to blame"), "{to}: {out}");
+        assert!(out.contains(&format!("- **{} Be strict (#2)**: in `test`", &ids[2][..7])), "{to}: {out}");
+        assert!(!out.contains("Bump checkout (#1)**") && !out.contains("Fine (#3)**"), "{to}: {out}");
+        assert!(out.contains(&format!("<!-- explain-red verdict: CI unknown {}..{} -->", ids[0], ids[3])), "{to}: {out}");
+    }
+    // The step runs as it did, so what changed is outside: the merge touched only another step.
+    let strict = lax.replace("MODE: lax", "MODE: strict");
+    let bumped = strict.replace("checkout@v1", "checkout@v2");
+    let ids =
+        explain_history(&world, &[("green", &[(file, &strict)]), ("Bump checkout (#1)", &[(file, &bumped)])], &job("Run scripts/check.sh"));
+    let (code, out, err) = explain_one(&world, &[]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("**something outside the repository changed**"), "{out}");
+    assert!(out.contains(&format!("<!-- explain-red verdict: CI outside {} -->", ids[0])), "{out}");
+}
+
 /// A job the pull request's run skipped, left out or gave no conclusion didn't run there; one that
 /// ended any other way than green ran, and was merged anyway.
 #[cfg(unix)]

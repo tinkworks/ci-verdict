@@ -480,8 +480,9 @@ It reads the run with the authenticated `gh`, clones the repository bare, and ex
 this repository on the default branch, at a commit on that branch in the clone: it runs that commit's code, so never anyone
 else's. Progress (`ci-verdict explain: checking <sha>`) goes to stderr and the Markdown report to stdout, ending in a
 `<!-- explain-red verdict: <workflow> <verdict> -->` marker. First it reruns the failed checks at the last green run of the
-same workflow and event: if they fail there too, something outside the repository changed. Then at the red commit: if
-they pass there, the failure doesn't reproduce. Otherwise it bisects the merges between, and says why the first failing
+same workflow and event: if they fail there too, something outside the repository changed, unless the workflow now runs a
+failed step with another command or environment than it did there: then it names the merges that changed that, and can't
+tell. Then at the red commit: if they pass there, the failure doesn't reproduce. Otherwise it bisects the merges between, and says why the first failing
 merge's pull request was green — its checks never ran this workflow, skipped the job, or passed on an older main, naming
 the merges it didn't see that touch a file the failure points at or the merge changed. A check that can't run at the green
 commit (its command or a package it needs came in since) counts as passing there. A finished report exits 0 whatever its
