@@ -129,7 +129,7 @@ cancelled, one line each naming the job and the result. Red wins over 2.")]
     },
     /// Whether a required check always reports, in every workflow in a directory.
     #[command(after_help = "Exit codes: 0 every required check is posted by a job and always reports; 1 one might not \
-report, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
+report, or, with --no-dispatch, a dispatched run posts one, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
 workflows by that name: a misspelled name, a check from outside them (a GitHub App), or, when a job's check name \
 can't be read from its workflow (an expression other than a matrix value, a matrix that can't be expanded exactly, a \
 reusable workflow), one that can't be told; or, with --no-dispatch, whether a dispatched run posts one; or whether a failure of a job that posts one, or of a job \

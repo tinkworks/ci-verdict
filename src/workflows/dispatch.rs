@@ -253,8 +253,8 @@ impl Reader<'_> {
 }
 
 /// The names that the condition `text` looks for among the jobs asked for, and whether it looks for `all` too. `None` when
-/// it isn't read here: one of its `contains(` has neither shape, it compares something else with `all`, or being asked for may
-/// be what skips the job.
+/// it isn't read here: one of its `contains(` has neither shape or searches something else, it compares something else with
+/// `all`, or being asked for may be what skips the job.
 fn names_in(text: &str, matrix: Option<&Matrix>, inputs: &BTreeSet<String>) -> Option<(Vec<String>, bool)> {
     // What is between quotes is every second piece.
     let pieces: Vec<&str> = text.split('\'').collect();
@@ -292,16 +292,25 @@ fn names_in(text: &str, matrix: Option<&Matrix>, inputs: &BTreeSet<String>) -> O
         let Some(inner) = quoted.strip_prefix(',').and_then(|rest| rest.strip_suffix(',')) else {
             continue;
         };
+        // As with `==`: what is searched must hold the jobs asked for, or the name is never found in it.
+        let searched = || {
+            let left = pieces[..i].join("'");
+            let start = left.to_ascii_lowercase().rfind("contains(")?;
+            asks(&left[start..], inputs).then_some(())
+        };
         if inner == "all" {
+            searched()?;
             all = true;
             found += 1;
         } else if is_name(inner) {
+            searched()?;
             names.push(inner.to_owned());
             found += 1;
         } else if inner == "{0}"
             && let Some((argument, _)) = after.strip_prefix(',')?.split_once(')')
             && matrix_key(argument.trim()).is_some()
         {
+            searched()?;
             let (matrix, template) = (matrix?, format!("${{{{ {} }}}}", argument.trim()));
             for (combo, sure) in &matrix.combos {
                 names.push(put_in(&template, matrix, combo).ok().filter(|name| *sure && is_name(name))?);
@@ -491,6 +500,37 @@ mod tests {
             let doubt = of(all).unwrap_or_else(|| panic!("{all}: no doubt"));
             assert!(doubt.starts_with("can't tell whether ci runs every job for all"), "{all}: {doubt}");
         }
+    }
+
+    /// From the review of #140: the same for `contains(`, and for a job's name.
+    #[test]
+    fn a_name_counts_only_where_the_jobs_asked_for_are_searched() {
+        let named = "contains(format(',{0},', github.event.client_payload.jobs), ',a,')";
+        let of = |more: &str| table(&[("ci.yml", &takes("ci", &format!("  a:\n    if: \"{named} || {more}\"\n    {CHECKOUT}\n")))]);
+        for asked in ["github.event.client_payload.jobs", "inputs.jobs || github.event.client_payload.jobs || 'all'"] {
+            let read = of(&format!("Contains(format(',{{0}},', {asked}), ',all,') || contains(format(',{{0}},', {asked}), ',b,')"));
+            assert_eq!(read.lines(), ["ci a,b,all"], "{asked}");
+            assert_eq!(read.check("ci", "all").expect(asked), None);
+        }
+        for (more, jobs) in [
+            ("contains(format(',{0},', inputs.jobs), ',all,')", "all"),
+            ("contains(format(',{0},', inputs.jobs || 'all'), ',all,')", "all"),
+            ("contains(format(',{0},', inputs.jobs), ',b,')", "b"),
+        ] {
+            let doubt = of(more).check("ci", jobs).expect("sent").unwrap_or_else(|| panic!("{more}: no doubt"));
+            assert!(doubt.starts_with("can't tell whether ci "), "{more}: {doubt}");
+        }
+        // A name that comes from the matrix.
+        let step = |asked: &str| {
+            let of_id = "contains(format(',{0},', ASKED), format(',{0},', matrix.id))".replace("ASKED", asked);
+            let also = "github.event.client_payload.jobs == 'all'";
+            table(&[(
+                "ci.yml",
+                &takes("ci", &format!("  a:\n    strategy: {{matrix: {{id: [x, y]}}}}\n    if: \"{of_id} || {also}\"\n    {CHECKOUT}\n")),
+            )])
+        };
+        assert_eq!(step("github.event.client_payload.jobs").check("ci", "x").expect("sent"), None);
+        assert!(step("inputs.jobs").check("ci", "x").expect("sent").is_some());
     }
 
     #[test]
