@@ -15,24 +15,52 @@ jobs:
         v:
           - {n: ctrl-other-letter, s: "é"}
           - {n: ctrl-ascii-case, s: "a"}
-          - {n: title-case-00, s: "ßᾳῃῳᾀᾁᾂᾃᾄᾅᾆᾇᾐᾑᾒᾓ"}
-          - {n: title-case-01, s: "ᾔᾕᾖᾗᾠᾡᾢᾣᾤᾥᾦᾧ"}
-          - {n: same-class-00, s: "KKkSSsÅåǅǈǋǲβεΘθ"}
-          - {n: same-class-01, s: "θϑͅͅικµπρςφΩωвдо"}
-          - {n: same-class-02, s: "сттᲄъѣṡᲈ"}
-          - {n: pair-fb05-fb06, s: "ﬅ"}
-          - {n: pair-0390-1fd3, s: "ΐ"}
-          - {n: pair-03b0-1fe3, s: "ΰ"}
+          - {n: new-00df-1df95, s: "ß"}
+          - {n: new-0277-a7dd, s: "ɷ"}
+          - {n: new-027c-a7e2, s: "ɼ"}
+          - {n: new-1df40-1df41, s: "𝽀"}
+          - {n: new-1df48-1df49, s: "𝽈"}
+          - {n: new-1df4a-1df4b, s: "𝽊"}
+          - {n: new-1df4d-1df4e, s: "𝽍"}
+          - {n: new-1df51-1df52, s: "𝽑"}
+          - {n: new-1df68-1df69, s: "𝽨"}
+          - {n: new-1df6a-1df6b, s: "𝽪"}
+          - {n: new-1df6c-1df6d, s: "𝽬"}
+          - {n: new-1df6e-1df6f, s: "𝽮"}
+          - {n: new-1df72-1df73, s: "𝽲"}
+          - {n: new-1df74-1df75, s: "𝽴"}
+          - {n: new-1df76-1df77, s: "𝽶"}
+          - {n: new-1df78-1df79, s: "𝽸"}
+          - {n: new-1df7a-1df7b, s: "𝽺"}
+          - {n: new-1df7c-1df7d, s: "𝽼"}
+          - {n: new-1df7e-1df7f, s: "𝽾"}
+          - {n: new-1e9e-1df95, s: "ẞ"}
+          - {n: new-ab4b-ab6c, s: "ꭋ"}
+          - {n: new-ab4c-ab6d, s: "ꭌ"}
         exclude:
           - v: {n: ctrl-other-letter, s: "è"}
           - v: {n: ctrl-ascii-case, s: "A"}
-          - v: {n: title-case-00, s: "ẞᾼῌῼᾈᾉᾊᾋᾌᾍᾎᾏᾘᾙᾚᾛ"}
-          - v: {n: title-case-01, s: "ᾜᾝᾞᾟᾨᾩᾪᾫᾬᾭᾮᾯ"}
-          - v: {n: same-class-00, s: "kKKsſſÅÅǆǉǌǳϐϵϴϑ"}
-          - v: {n: same-class-01, s: "ϴϴιιιϰμϖϱσϕΩΩᲀᲁᲂ"}
-          - v: {n: same-class-02, s: "ᲃᲄᲅᲅᲆᲇẛꙋ"}
-          - v: {n: pair-fb05-fb06, s: "ﬆ"}
-          - v: {n: pair-0390-1fd3, s: "ΐ"}
-          - v: {n: pair-03b0-1fe3, s: "ΰ"}
+          - v: {n: new-00df-1df95, s: "𝾕"}
+          - v: {n: new-0277-a7dd, s: "꟝"}
+          - v: {n: new-027c-a7e2, s: "꟢"}
+          - v: {n: new-1df40-1df41, s: "𝽁"}
+          - v: {n: new-1df48-1df49, s: "𝽉"}
+          - v: {n: new-1df4a-1df4b, s: "𝽋"}
+          - v: {n: new-1df4d-1df4e, s: "𝽎"}
+          - v: {n: new-1df51-1df52, s: "𝽒"}
+          - v: {n: new-1df68-1df69, s: "𝽩"}
+          - v: {n: new-1df6a-1df6b, s: "𝽫"}
+          - v: {n: new-1df6c-1df6d, s: "𝽭"}
+          - v: {n: new-1df6e-1df6f, s: "𝽯"}
+          - v: {n: new-1df72-1df73, s: "𝽳"}
+          - v: {n: new-1df74-1df75, s: "𝽵"}
+          - v: {n: new-1df76-1df77, s: "𝽷"}
+          - v: {n: new-1df78-1df79, s: "𝽹"}
+          - v: {n: new-1df7a-1df7b, s: "𝽻"}
+          - v: {n: new-1df7c-1df7d, s: "𝽽"}
+          - v: {n: new-1df7e-1df7f, s: "𝽿"}
+          - v: {n: new-1e9e-1df95, s: "𝾕"}
+          - v: {n: new-ab4b-ab6c, s: "꭬"}
+          - v: {n: new-ab4c-ab6d, s: "꭭"}
     steps:
       - run: "true"
