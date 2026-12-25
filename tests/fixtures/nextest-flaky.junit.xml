@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="4" skipped="0" failures="2" errors="0" uuid="290ff92d-86be-4c98-bb9a-cc6bac98e18d" timestamp="2026-12-25T00:32:52.842+00:00" time="0.013">
+    <testsuite name="fl" tests="4" skipped="0" errors="0" failures="2">
+        <testcase name="tests::steady" classname="fl" timestamp="2026-12-25T00:32:52.842+00:00" time="0.005"/>
+        <testcase name="tests::sometimes" classname="fl" timestamp="2026-12-25T00:32:52.849+00:00" time="0.005">
+            <flakyFailure timestamp="2026-12-25T00:32:52.842+00:00" time="0.005" message="thread &apos;tests::sometimes&apos; (10287) panicked at src/lib.rs:5:30" type="test failure with exit code 101">thread &apos;tests::sometimes&apos; (10287) panicked at src/lib.rs:5:30:
+boom &lt;flakyFailure&gt; &amp; &quot;]]&gt;&quot; &lt;/testcase&gt;
+red
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                <system-out>
+running 1 test
+test tests::sometimes ... FAILED
+
+failures:
+
+failures:
+    tests::sometimes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+</system-out>
+                <system-err>
+thread &apos;tests::sometimes&apos; (10287) panicked at src/lib.rs:5:30:
+boom &lt;flakyFailure&gt; &amp; &quot;]]&gt;&quot; &lt;/testcase&gt;
+red
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+            </flakyFailure>
+        </testcase>
+        <testcase name="tests::never" classname="fl" timestamp="2026-12-25T00:32:52.842+00:00" time="0.006">
+            <failure message="thread &apos;tests::never&apos; (10289) panicked at src/lib.rs:7:26" type="test failure with exit code 101">thread &apos;tests::never&apos; (10289) panicked at src/lib.rs:7:26:
+never
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace</failure>
+            <rerunFailure timestamp="2026-12-25T00:32:52.849+00:00" time="0.005" message="thread &apos;tests::never&apos; (10295) panicked at src/lib.rs:7:26" type="test failure with exit code 101">thread &apos;tests::never&apos; (10295) panicked at src/lib.rs:7:26:
+never
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                <system-out>
+running 1 test
+test tests::never ... FAILED
+
+failures:
+
+failures:
+    tests::never
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+</system-out>
+                <system-err>
+thread &apos;tests::never&apos; (10295) panicked at src/lib.rs:7:26:
+never
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+            </rerunFailure>
+            <system-out>
+running 1 test
+test tests::never ... FAILED
+
+failures:
+
+failures:
+    tests::never
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+</system-out>
+            <system-err>
+thread &apos;tests::never&apos; (10289) panicked at src/lib.rs:7:26:
+never
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+        </testcase>
+        <testcase name="tests::strict" classname="fl" timestamp="2026-12-25T00:32:52.849+00:00" time="0.006">
+            <failure message="test passed on attempt 2/2 but is configured to fail when flaky" type="flaky failure"/>
+            <flakyFailure timestamp="2026-12-25T00:32:52.842+00:00" time="0.006" message="thread &apos;tests::strict&apos; (10290) panicked at src/lib.rs:6:27" type="test failure with exit code 101">thread &apos;tests::strict&apos; (10290) panicked at src/lib.rs:6:27:
+strict
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                <system-out>
+running 1 test
+test tests::strict ... FAILED
+
+failures:
+
+failures:
+    tests::strict
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+</system-out>
+                <system-err>
+thread &apos;tests::strict&apos; (10290) panicked at src/lib.rs:6:27:
+strict
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+            </flakyFailure>
+        </testcase>
+    </testsuite>
+</testsuites>

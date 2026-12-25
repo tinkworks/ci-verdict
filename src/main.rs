@@ -8,6 +8,7 @@ mod culprit;
 mod evidence;
 mod explain;
 mod fetch;
+mod flaky;
 mod gate;
 mod kani;
 mod prs;
@@ -168,6 +169,42 @@ crash), can't be started, or its output can't be written.")]
         /// The command and its arguments, e.g. `cargo deny --locked check advisories`. It is run as it is, without a shell.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
         command: Vec<OsString>,
+    },
+    /// Name the tests that failed and then passed on a retry, from nextest's `JUnit` report: a warning for each, and a list
+    /// in the job summary.
+    #[command(after_help = "Exit codes: 0 no test is flaky, or --fail wasn't given; 1 one is, with --fail; 2 the report is \
+missing, cut short or has no test in it.")]
+    Flaky {
+        /// The report.
+        #[arg(default_value = "target/nextest/ci/junit.xml")]
+        junit: PathBuf,
+        /// Exit 1 when a test is flaky. Also with `$FLAKY_FAIL` set to 1.
+        #[arg(long)]
+        fail: bool,
+    },
+    /// Run some of a workflow's jobs at one commit, by a `repository_dispatch` event: that takes only write access to the
+    /// contents, where `gh workflow run` takes it to the actions.
+    #[command(after_help = "Exit codes: 0 GitHub took the event, which says nothing about how the run ends; 2 it wasn't sent: \
+no workflow takes it, it can't be asked for one of the jobs, a workflow can't be read, or `gh` failed.")]
+    Dispatch {
+        /// The event, one of the `types` of a workflow's `repository_dispatch`.
+        #[arg(required_unless_present = "list")]
+        event: Option<String>,
+        /// The jobs, separated by commas, or `all`.
+        #[arg(required_unless_present = "list")]
+        jobs: Option<String>,
+        /// The branch, tag or commit to run at. The short name of a commit of this clone is sent in full.
+        #[arg(value_name = "REF", default_value = "main")]
+        at: String,
+        /// Print each event and the jobs it can be asked for instead, and send nothing.
+        #[arg(long, conflicts_with_all = ["event", "jobs", "at", "repo"])]
+        list: bool,
+        /// OWNER/REPO. Defaults to `$GH_REPO`, else the repository of the remote `origin`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// The directory of workflows.
+        #[arg(long, default_value = ".github/workflows")]
+        dir: PathBuf,
     },
     /// From a red run on main, print the merges it covers and the command that reruns each failed test.
     Main {
@@ -427,6 +464,11 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             workflows(&dir, required, &outside, merge_queue, &evidence::vouching(config.as_deref())?)
         }
         Cmd::Audit { report, command } => audit_cmd(report, &command),
+        Cmd::Flaky { junit, fail } => flaky_cmd(&junit, fail),
+        Cmd::Dispatch { event, jobs, at, list, repo, dir } => {
+            let request = event.zip(jobs).filter(|_| !list);
+            dispatch_cmd(request.as_ref().map(|(event, jobs)| (event.as_str(), jobs.as_str())), at, repo, &dir)
+        }
         Cmd::Main { fetch, base, head, logged_at, workflow, logs, prs, repo, branch, sha, github_url } => {
             if let Some(run) = fetch {
                 return fetch_main(&run, repo, branch, sha, workflow, github_url);
@@ -2147,6 +2189,70 @@ fn audit_cmd(report: Option<PathBuf>, command: &[OsString]) -> anyhow::Result<Ex
         writeln!(out, "::error title=audit::{}", audit::message(&format!("{}: {line}", audit.why))).context("write to stdout")?;
     }
     Ok(ExitCode::from(audit.outcome.code()))
+}
+
+/// `flaky`: a warning on stdout for each test of the report that passed only on retry, and a list in the file
+/// `$GITHUB_STEP_SUMMARY` names, else on stdout. A report that isn't there says nothing about the tests, so it is an error.
+fn flaky_cmd(junit: &Path, fail: bool) -> anyhow::Result<ExitCode> {
+    let text = std::fs::read_to_string(junit).with_context(|| format!("read {}", junit.display()))?;
+    let tests = flaky::tests(&text).with_context(|| format!("{}", junit.display()))?;
+    if tests.is_empty() {
+        println!("no flaky tests");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let summary = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()).map(PathBuf::from);
+    append_summary(&flaky::summary(&tests), summary.as_deref())?;
+    print!("{}", flaky::warnings(&tests));
+    let fail = fail || std::env::var("FLAKY_FAIL").is_ok_and(|value| value == "1");
+    Ok(if fail { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+/// `dispatch`: sends the event of `request`, with its jobs and the ref `at`, when the workflows in `dir` take it; without a
+/// `request`, prints what they take.
+fn dispatch_cmd(request: Option<(&str, &str)>, at: String, repo: Option<String>, dir: &Path) -> anyhow::Result<ExitCode> {
+    let files = workflow_files(dir)?;
+    let texts = files.iter().map(|(name, _, text)| (name.as_str(), text.as_str())).collect();
+    let table = workflows::dispatch::Table::read(&texts).with_context(|| format!("{}", dir.display()))?;
+    let Some((event, jobs)) = request else {
+        for line in table.lines() {
+            println!("{}", escaped(&line));
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    if let Some(doubt) = table.check(event, jobs)? {
+        eprintln!("ci-verdict dispatch: {}", escaped(&doubt));
+    }
+    ensure!(!at.is_empty(), "the ref is empty");
+    // GitHub checks out no short name of a commit.
+    let short = (7..40).contains(&at.len()) && at.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let at = if short { commit(Path::new("."), &at).unwrap_or(at) } else { at };
+    let repo = match flag_or_env(repo, "GH_REPO") {
+        Some(repo) => repo,
+        None => origin_repo(&git_out(Path::new("."), &["remote", "get-url", "origin"]).context("no --repo, no $GH_REPO")?)?,
+    };
+    ensure!(is_repo(&repo), "`{}` is not OWNER/REPO", escaped(&repo));
+    fetch::dispatch(&repo, event, jobs, &at)?;
+    let server = flag_or_env(None, "GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
+    println!("dispatched {event} jobs={jobs} ref={} on {repo}", escaped(&at));
+    println!("runs: {server}/{repo}/actions?query=event%3Arepository_dispatch");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whether `repo` is written as `OWNER/REPO`.
+fn is_repo(repo: &str) -> bool {
+    let part =
+        |part: &str| !matches!(part, "" | "." | "..") && part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    repo.split_once('/').is_some_and(|(owner, name)| part(owner) && part(name))
+}
+
+/// The `OWNER/REPO` that the URL of a remote ends with: `https://host/OWNER/REPO.git`, `git@host:OWNER/REPO`. The URL can hold
+/// a token, so an error doesn't show it.
+fn origin_repo(url: &str) -> anyhow::Result<String> {
+    let url = url.trim().trim_end_matches('/');
+    let path = url.strip_suffix(".git").unwrap_or(url);
+    let mut parts = path.rsplit(['/', ':']);
+    let repo = parts.next().zip(parts.next()).map(|(name, owner)| format!("{owner}/{name}"));
+    repo.filter(|repo| is_repo(repo)).context("the URL of the remote origin doesn't end with OWNER/REPO: give --repo")
 }
 
 /// `kani`: the harness crates the event runs, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`.
