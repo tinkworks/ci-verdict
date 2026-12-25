@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use saphyr::{LoadableYamlNode, Scalar, ScalarStyle, Yaml, YamlLoader};
 
 /// The problem with an `--outside` entry naming a job `file` doesn't have.
@@ -1462,6 +1462,42 @@ pub(crate) fn job_info(file: &str, text: &str, job: &str) -> anyhow::Result<Opti
         Err(_) => vec!["an `env:` that can't be read".to_owned()],
     };
     Ok(Some(JobInfo { blocked, env, steps, outer }))
+}
+
+/// How the workflow `text` (`file` names it in refusals) runs the step `step` of `job`, as one text to compare with the same of
+/// another version: the steps called that, what the job sets for them, and the workflow's own `env:` and `defaults:`. Without
+/// a `step`, every step of the job counts. `None` when there is no such job, and an error for what can't be read.
+pub(crate) fn how_it_runs(file: &str, text: &str, job: &str, step: Option<&str>) -> anyhow::Result<Option<String>> {
+    let docs = Yaml::load_from_str(text).map_err(|e| anyhow::anyhow!("{file}: can't be read as YAML: {e}"))?;
+    let [doc] = docs.as_slice() else {
+        bail!("{file}: can't be read as one workflow: it has {} YAML documents", docs.len());
+    };
+    let top = entries_of(file, doc, "the workflow")?;
+    let jobs = match field(&top, "jobs") {
+        Some(jobs) if !is_null(jobs) => entries_of(file, jobs, "jobs")?,
+        _ => return Ok(None),
+    };
+    let Some(one_job) = field(&jobs, job) else {
+        return Ok(None);
+    };
+    let fields = entries_of(file, one_job, &format!("job {job}"))?;
+    let as_text = |node: &Yaml<'_>| canonical(node).with_context(|| format!("{file}: job {job} can't be read"));
+    let mut parts = Vec::new();
+    let job_keys = ["env", "defaults", "if", "runs-on", "container", "services", "strategy"];
+    for (from, keys) in [(&top, &["env", "defaults"][..]), (&fields, &job_keys[..])] {
+        for key in keys {
+            parts.push(framed(field(from, key).map_or_else(|| Ok(String::new()), as_text)?));
+        }
+    }
+    let steps = match field(&fields, "steps").map(plain) {
+        None | Some(Yaml::Value(Scalar::Null)) => &[][..],
+        Some(Yaml::Sequence(steps)) => steps.as_slice(),
+        Some(_) => bail!("{file}: job {job}'s steps aren't a list, so they can't be read"),
+    };
+    for node in steps.iter().filter(|node| step.is_none() || step_info(file, node).called.as_deref() == step) {
+        parts.push(framed(as_text(node)?));
+    }
+    Ok(Some(parts.concat()))
 }
 
 /// The `env:` of `fields`, each value as written.
@@ -3245,6 +3281,36 @@ jobs:
         assert_eq!(job_info("w.yml", text, "feat").unwrap().expect("the job").blocked.as_deref(), Some("it builds with features"));
         assert!(job_info("w.yml", text, "ghost").unwrap().is_none());
         assert!(job_info("w.yml", "on: [pull_request\n", "test").is_err());
+    }
+
+    /// #128: what a step runs with is its own lines, its job's and the workflow's, and no other step's or job's.
+    #[test]
+    fn how_a_step_runs_changes_with_its_command_or_environment_only() {
+        let text = "on: push\nenv:\n  TOP: 1\njobs:\n  test:\n    runs-on: x\n    env:\n      SEED: 1\n    steps:\n      - uses: setup@v1\n      - run: scripts/a.sh\n        env:\n          MODE: lax\n  other:\n    runs-on: y\n";
+        let how = |text: &str, step: Option<&str>| how_it_runs("w.yml", text, "test", step).expect("readable").expect("the job");
+        let step = Some("Run scripts/a.sh");
+        let before = how(text, step);
+        for (from, to) in [
+            ("MODE: lax", "MODE: strict"),
+            ("SEED: 1", "SEED: 2"),
+            ("TOP: 1", "TOP: 2"),
+            ("a.sh", "a.sh --all"),
+            ("runs-on: x", "runs-on: z"),
+            ("    steps:", "    defaults: {run: {shell: sh}}\n    steps:"),
+            ("      - run: scripts/a.sh\n", "      - run: scripts/a.sh\n        if: always()\n"),
+        ] {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            assert_ne!(how(&text.replace(from, to), step), before, "{to}");
+        }
+        for (from, to) in [("setup@v1", "setup@v2"), ("runs-on: y", "runs-on: z"), ("on: push", "# why\non: [push]")] {
+            assert_eq!(how(&text.replace(from, to), step), before, "{to}");
+        }
+        // Which step it was isn't known, so any of them counts.
+        assert_ne!(how(&text.replace("setup@v1", "setup@v2"), None), how(text, None));
+        assert_eq!(how_it_runs("w.yml", text, "ghost", step).expect("readable"), None);
+        for bad in ["", "on: [push\n", "jobs:\n  test:\n    steps: 1\n", "jobs:\n  test:\n    env: *nope\n"] {
+            assert!(how_it_runs("w.yml", bad, "test", step).is_err(), "{bad:?}");
+        }
     }
 
     fn judged(text: &str, required: &[&str], merge_queue: bool) -> Judged {

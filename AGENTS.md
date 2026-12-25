@@ -33,7 +33,8 @@ Decides which CI checks a change needs, and whether they all passed.
   (label, issue create/edit/comment/close), through `gh` only.
 - `src/workflows.rs`: whether a required check always reports, in a merge queue too when asked, parsed as YAML (which required checks a workflow's
   jobs post, a matrix's expanded as GitHub's runner names its jobs, and which jobs' check names it can't read), and
-  which jobs an edit to a workflow touches (`jobs_touched`). Pure: text in, problems out; what it cannot read is an
+  which jobs an edit to a workflow touches (`jobs_touched`), and how a job's step runs, to compare two versions
+  (`how_it_runs`). Pure: text in, problems out; what it cannot read is an
   error.
 - `src/explain.rs`: the pure pieces of `explain` — the rerun command for a failed job, the excerpt, how a rerun at a
   commit is judged, and whether a job may be rerun with the environment its workflow gives it, from the config's

@@ -1172,6 +1172,8 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
     let workflow_stem = wf_file.strip_suffix(".yaml").or_else(|| wf_file.strip_suffix(".yml")).unwrap_or(&wf_file).to_owned();
     let (mut checks, mut kinds, mut ran_jobs, mut not_here): (Vec<String>, Vec<explain::Kind>, Vec<String>, Vec<String>) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    // The job behind each check, and its failed step where the workflow tells which one that is.
+    let mut ran_steps: Vec<(String, Option<String>)> = Vec::new();
     // What the workflow's own `env:` sets, which no rerun has.
     let mut left_out: BTreeSet<String> = BTreeSet::new();
     let (mut all_tests_set, mut all_log): (BTreeSet<(String, String)>, String) = (BTreeSet::new(), String::new());
@@ -1228,6 +1230,8 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
         checks.push(format!("{}{command}", explain::export_prefix(&envs)));
         kinds.push(kind);
         ran_jobs.push(format!("`{}`", job.name));
+        let known = info.iter().flat_map(|info| &info.steps).any(|one| one.called.as_deref() == Some(step.as_str()));
+        ran_steps.push((job.name.clone(), known.then_some(step)));
     }
     let all_tests: Vec<(String, String)> = all_tests_set.into_iter().collect();
     let key_log = explain::excerpt(&all_log, 200);
@@ -1319,6 +1323,22 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
                 return Ok((workflow, format!("other-tests {green}")));
             }
             1 => {
+                // The rerun has the red commit's command and environment, and CI passed there with that commit's own.
+                if let Some(changed) = workflow_changes(&dir, &raw.path, &ran_steps, &green, &red)? {
+                    report.push_str(&format!(
+                        "It fails at {} too, but {workflow} passed there with another command or environment: the workflow changed since. **This can't tell** whether that broke it or something outside the repository did.\n",
+                        red::short(&green)
+                    ));
+                    if !changed.is_empty() {
+                        report.push_str("\nWhat changed how the failed step runs:\n\n");
+                    }
+                    for merge in &changed {
+                        let (sha, jobs) = (&merge.sha, merge.jobs.join(", "));
+                        report.push_str(&format!("- **{} {}**: in {jobs}\n", red::short(sha), subject_at(&dir, sha)));
+                    }
+                    push_fence(report, output_at(&checker, &green), 20);
+                    return Ok((workflow, format!("unknown {green}..{red}")));
+                }
                 report.push_str(&format!(
                     "It fails at {} too, where {workflow} passed before: **something outside the repository changed** (an advisory, a tool, a service, the runner). No merge is to blame.\n",
                     red::short(&green)
@@ -1491,6 +1511,57 @@ fn explain_inner(report: &mut String, args: &ExplainArgs, run: u64) -> anyhow::R
         report.push_str(&format!("  None of them touches a file the failure names or #{pr_number} changes.\n"));
     }
     Ok((workflow, format!("culprit {culprit}")))
+}
+
+/// A merge that changed how the workflow runs a failed step.
+struct WorkflowChange {
+    sha: String,
+    /// The jobs of those steps.
+    jobs: Vec<String>,
+}
+
+/// Whether the workflow file `path` runs any of `steps`, each a job and its step, otherwise at `red` than at `green`: `None`
+/// when it runs them all the same, or else the merges between that changed one. In a file that
+/// changed, what can't be read at either commit counts as changed.
+fn workflow_changes(
+    dir: &Path,
+    path: &str,
+    steps: &[(String, Option<String>)],
+    green: &str,
+    red: &str,
+) -> anyhow::Result<Option<Vec<WorkflowChange>>> {
+    let same = git_in(dir, &["diff", "--quiet", "--end-of-options", green, red, "--", &format!(":(literal){path}")])?;
+    if same.status.success() {
+        return Ok(None);
+    }
+    // For each step how it runs at `sha`, and `None` where that can't be read.
+    let at = |sha: &str| -> anyhow::Result<Vec<Option<Option<String>>>> {
+        let out = git_in(dir, &["show", &format!("{sha}:{path}")])?;
+        let text = out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned());
+        Ok(steps.iter().map(|(job, step)| workflows::how_it_runs(path, text.as_deref()?, job, step.as_deref()).ok()).collect())
+    };
+    let differs = |a: &Option<Option<String>>, b: &Option<Option<String>>| a.is_none() || a != b;
+    let mut before = at(green)?;
+    if !before.iter().zip(&at(red)?).any(|(a, b)| differs(a, b)) {
+        return Ok(None);
+    }
+    let (range, file) = (format!("{green}..{red}"), format!(":(literal){path}"));
+    let log = git_out(dir, &["log", "--first-parent", "--reverse", "--format=%H", "--end-of-options", &range, "--", &file])?;
+    let mut changed = Vec::new();
+    for sha in log.lines().map(str::trim).filter(|sha| !sha.is_empty()) {
+        let after = at(sha)?;
+        let jobs: Vec<String> = steps
+            .iter()
+            .zip(before.iter().zip(&after))
+            .filter(|(_, (a, b))| differs(a, b))
+            .map(|((job, _), _)| format!("`{job}`"))
+            .collect();
+        if !jobs.is_empty() {
+            changed.push(WorkflowChange { sha: sha.to_owned(), jobs });
+        }
+        before = after;
+    }
+    Ok(Some(changed))
 }
 
 /// What finds the function `name` in a file, as an extended regular expression: `fn adds(` or `fn adds<`, and not
