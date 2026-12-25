@@ -38,6 +38,16 @@ name = "flaky"
 path = "tests/flaky.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "stale_base"
+path = "tests/stale_base.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "wall_time"
+path = "tests/wall_time.rs"
+required-features = ["cli"]
+
 # The command needs `cli`; without it, what is left is the library.
 [features]
 default = ["cli"]

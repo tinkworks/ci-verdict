@@ -400,6 +400,48 @@ way, `dispatch` sends the event, for `all` too, and says on stderr that it can't
 job whose needed job was skipped, unless its `if:` has `!cancelled()` or `always()`, so ask for both. Exit 0 means that GitHub took the event, not that the run
 passed. The repository is `--repo`, else `$GH_REPO`, else the remote `origin`.
 
+`stale-base` says whether a pull request is red because of main. Its run tests it merged with main as main was when the run
+started: if main was red then, so is the pull request, and a rerun tests the same base again. It has three parts:
+
+```bash
+ci-verdict stale-base failed-tests          # in the job that ran nextest, if it failed: names the failed tests
+ci-verdict stale-base explain               # in the required job of a pull request: whose failure is it?
+ci-verdict stale-base refresh --dry-run     # after main went green again: the pull requests that helps
+```
+
+- `failed-tests` reads nextest's JUnit report (`target/nextest/ci/junit.xml`, or the file given) and prints an `::error` line titled
+  `failed test` for each of the first ten, which is what GitHub keeps of a step. The other two read them. A report that is missing,
+  cut short or without a test is exit 2.
+- `explain` prints the commit of main that the run tested as a `tested base` notice. For each failed job it then says, in the job
+  summary, whether main was red the same way there, is red now, or neither. The commit is the first parent of `--sha` (`$SHA`, else
+  `$GITHUB_SHA`), or `--base` (`$BASE_SHA`) when that is no merge; the run is `--run` (`$RUN_ID`, else `$GITHUB_RUN_ID`).
+- `refresh` runs after main's green run `--run` (`$RUN_ID`, else the newest finished one). Where main was red before it, it updates
+  the branch of each open pull request whose last run tested a commit main was red at and failed the same way. A fork's branch, or
+  one that GitHub won't update, gets a comment instead, once for each fix. It writes with the token in `$WRITE_TOKEN`, else the one
+  `gh` has: a push made with a workflow's own `GITHUB_TOKEN` starts no CI, so give it an App's, or `--comment-only`
+  (`COMMENT_ONLY=1`). `--dry-run` (`DRY_RUN=1`) only prints. A pull request it can't read, update or comment on is a `failed` line
+  and exit 2, after the others had their turn.
+
+"The same way" is the same job, whatever its matrix values, and a test in common where both runs name some. Main's state at a commit
+is that of its first finished run that has it; a cancelled run says nothing. Where that isn't known (no such run yet, a commit
+further back than main's last 100, ten names on one side and none in common), it says that it can't tell. Both take `--repo` (`$REPO`,
+else `$GITHUB_REPOSITORY`), `--workflow` (`$WORKFLOW`, else `ci.yml`), `--branch` (`$BRANCH`, else `main`) and `--job`, the job that
+only reports the others (`ci`). They read with `gh`, which needs `actions: read`, `checks: read` and `contents: read`, and for
+`refresh` `pull-requests: read`, or `write` where it comments with that token.
+
+`wall-time` measures how long pull requests wait for their required check, and which job is worth making shorter:
+
+```bash
+ci-verdict wall-time                        # the newest 20 successful pull request runs of ci.yml; --runs N, or --since YYYY-MM-DD
+ci-verdict wall-time 137 138 --json         # the runs of these pull requests' head commits, as JSON in seconds
+```
+
+The time is from when a run's first job was created to the end of `--job` (`ci`), and `since run` counts from when the run was created,
+which is earlier if it was held behind another. For each job it gives the median and the 90th percentile of its time in the queue and
+running, and in how many runs it ended last or ran longest. Skipped jobs don't count. A run whose jobs were rerun counts the
+time between the attempts too. `--from DIR` reads `runs.json` and `jobs-<run id>.json`, saved from GitHub's answers, instead of
+asking `gh`. The repository is `--repo`, else `$GH_REPO`, else the remote `origin`. No run to measure is exit 2.
+
 `main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as
 `JOB=FILE`; it needs no network:
 
@@ -593,9 +635,9 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Planned, or green; or a clean `audit`; or no flaky test, or `flaky` without `--fail`; or GitHub took the event of `dispatch`; or a finished `explain` report, whatever its verdict |
+| 0 | Planned, or green; or a clean `audit`; or no flaky test, or `flaky` without `--fail`; or GitHub took the event of `dispatch`; or `stale-base` said what it found or did; or a `wall-time` report; or a finished `explain` report, whatever its verdict |
 | 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job; or `audit` found advisories; or `flaky --fail` found a flaky test |
-| 2 | Can't decide: an `audit` that couldn't run, a JUnit report `flaky` can't read, an event `dispatch` didn't send, a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 2 | Can't decide: an `audit` that couldn't run, a JUnit report `flaky` can't read, an event `dispatch` didn't send, a base `stale-base` can't tell or a pull request it couldn't judge, update or comment on, no run for `wall-time` to measure, a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 

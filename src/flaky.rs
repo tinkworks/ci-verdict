@@ -1,5 +1,5 @@
 //! The tests that failed and then passed on a retry, from nextest's `JUnit` report: a `<testcase>` that holds a
-//! `<flakyFailure>`. No XML library: only the tags count, and a report that doesn't end as it should is an error, as a
+//! `<flakyFailure>`; and those that failed, which hold a `<failure>` or an `<error>`. No XML library: only the tags count, and a report that doesn't end as it should is an error, as a
 //! run that was killed while writing it would otherwise read as one without flaky tests.
 
 use std::collections::BTreeSet;
@@ -11,7 +11,17 @@ pub(crate) type Test = (String, String);
 
 /// The flaky tests of the `JUnit` report `text`, sorted, each once.
 pub(crate) fn tests(text: &str) -> anyhow::Result<BTreeSet<Test>> {
-    let (mut flaky, mut cases) = (BTreeSet::new(), 0_usize);
+    holding(text, &["flakyFailure"])
+}
+
+/// The failed tests of the `JUnit` report `text`, sorted, each once.
+pub(crate) fn failed(text: &str) -> anyhow::Result<BTreeSet<Test>> {
+    holding(text, &["failure", "error"])
+}
+
+/// The tests of the report `text` whose test case holds one of `tags`.
+fn holding(text: &str, tags: &[&str]) -> anyhow::Result<BTreeSet<Test>> {
+    let (mut found, mut cases) = (BTreeSet::new(), 0_usize);
     let mut open: Vec<&str> = Vec::new();
     let mut case: Option<Test> = None;
     let mut rest = text;
@@ -47,7 +57,7 @@ pub(crate) fn tests(text: &str) -> anyhow::Result<BTreeSet<Test>> {
                 let called = attribute(tag, "name").context("a test case without a name")?;
                 case = Some((attribute(tag, "classname").unwrap_or_default(), called));
             }
-            "flakyFailure" if open.last() == Some(&"testcase") => flaky.extend(case.clone()),
+            _ if tags.contains(&name) && open.last() == Some(&"testcase") => found.extend(case.clone()),
             _ => {}
         }
         if !closed {
@@ -58,7 +68,7 @@ pub(crate) fn tests(text: &str) -> anyhow::Result<BTreeSet<Test>> {
         bail!("it ends inside `<{name}>`");
     }
     ensure!(cases > 0, "no test case in it");
-    Ok(flaky)
+    Ok(found)
 }
 
 /// Where the tag at the start of `text` ends: the first `>` that no attribute's quotes hold.
@@ -156,6 +166,15 @@ mod tests {
     #[test]
     fn a_real_report_names_the_tests_that_passed_on_retry() {
         assert_eq!(flaky(REAL), [test("fl", "tests::sometimes"), test("fl", "tests::strict")]);
+    }
+
+    #[test]
+    fn a_real_report_names_the_tests_that_failed() {
+        // `strict` passed on retry, and its `flaky-result = "fail"` makes that a failure.
+        let failed: Vec<Test> = super::failed(REAL).expect("a report").into_iter().collect();
+        assert_eq!(failed, [test("fl", "tests::never"), test("fl", "tests::strict")]);
+        let error = "<testsuite><testcase name='n' classname='c'><error/></testcase><testcase name='ok'/></testsuite>";
+        assert_eq!(super::failed(error).expect("a report"), BTreeSet::from([test("c", "n")]));
     }
 
     #[test]

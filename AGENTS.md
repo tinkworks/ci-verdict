@@ -30,8 +30,13 @@ Decides which CI checks a change needs, and whether they all passed.
   nothing can be rerun, compared with a model on every input up to a size. No git; `src/main.rs` answers what it asks.
 - `src/fetch.rs`: what GitHub knows about a red run, read with the authenticated `gh`, and the bare clone it is judged
   in. The token goes through the environment, never an argument. It also makes the writes `explain-issue` is run for
-  (label, issue create/edit/comment/close), through `gh` only.
-- `src/flaky.rs`: the tests of nextest's JUnit report that passed only on retry. `tests/flaky.rs` runs it.
+  (label, issue create/edit/comment/close) and those of `stale-base refresh` (update a branch, comment), through `gh` only.
+- `src/flaky.rs`: the tests of nextest's JUnit report that passed only on retry, and those that failed. `tests/flaky.rs` runs it.
+- `src/stale.rs`: whether a pull request is red because main was at the commit its run tested, and which ones a fix on main helps
+  (`stale-base`). What it asks GitHub is a trait: `src/fetch.rs` answers with `gh`, `src/stale/tests.rs` makes it up, and
+  `tests/stale_base.rs` runs it with a made-up `gh`.
+- `src/walltime.rs`: how long pull requests wait for their required check, from GitHub's runs and jobs. Pure. `src/main.rs` reads
+  them, and `tests/wall_time.rs` runs it.
 - `src/workflows/dispatch.rs`: which `repository_dispatch` events the workflows take and which jobs each can be asked for, read
   from their `if:`s. `src/main.rs` sends the event through `src/fetch.rs`, and `tests/dispatch.rs` runs it with a made-up `gh`.
 - `src/workflows.rs`: whether a required check always reports, in a merge queue too when asked, parsed as YAML (which required checks a workflow's

@@ -12,6 +12,7 @@ use anyhow::{Context, ensure};
 use serde::Deserialize;
 
 use crate::prs::Pr;
+use crate::{stale, walltime};
 
 /// A job of the run.
 pub(crate) struct Job {
@@ -21,9 +22,33 @@ pub(crate) struct Job {
 
 /// What `gh` printed, or an error that names what it asked for.
 fn gh(args: &[&str], asked: &str) -> anyhow::Result<String> {
-    let out = Command::new("gh").args(args).output().with_context(|| format!("start gh to read {asked}"))?;
+    gh_as(None, args, asked)
+}
+
+/// The same, with `token` in place of the one `gh` has. It goes through the environment, as an argument could be read by any
+/// process.
+fn gh_as(token: Option<&str>, args: &[&str], asked: &str) -> anyhow::Result<String> {
+    let mut command = Command::new("gh");
+    if let Some(token) = token {
+        command.env("GH_TOKEN", token);
+    }
+    let out = command.args(args).output().with_context(|| format!("start gh to read {asked}"))?;
     ensure!(out.status.success(), "gh can't read {asked}: {}", said(&out.stderr));
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Every page of the list at `url`, or an error that names what was asked for.
+fn pages<T: serde::de::DeserializeOwned>(url: &str, asked: &str) -> anyhow::Result<Vec<T>> {
+    let text = gh(&["api", "--paginate", url], asked)?;
+    // `--paginate` prints one JSON value for each page, back to back.
+    let pages = serde_json::Deserializer::from_str(&text).into_iter().collect::<Result<_, _>>();
+    pages.with_context(|| format!("gh: {asked} isn't what `gh api` prints"))
+}
+
+/// The one answer at `url`.
+fn answer<T: serde::de::DeserializeOwned>(url: &str, asked: &str) -> anyhow::Result<T> {
+    let text = gh(&["api", url], asked)?;
+    serde_json::from_str(&text).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))
 }
 
 /// The first line of what a command said, cut short: a whole log would hide the message.
@@ -432,20 +457,16 @@ struct CommentUser {
     login: String,
 }
 
+/// The comments on issue or pull request `number`, every page.
+fn comments(repo: &str, number: u64) -> anyhow::Result<impl Iterator<Item = CommentJson>> {
+    let url = format!("repos/{repo}/issues/{number}/comments?per_page=100");
+    Ok(pages::<Vec<CommentJson>>(&url, &format!("the comments on issue {number} in {repo}"))?.into_iter().flatten())
+}
+
 /// The bodies of the comments on issue `number` by `bot`, every page.
 pub(crate) fn bot_comment_bodies(repo: &str, number: u64, bot: &str) -> anyhow::Result<Vec<String>> {
-    let url = format!("repos/{repo}/issues/{number}/comments?per_page=100");
-    let asked = format!("the comments on issue {number} in {repo}");
-    let text = gh(&["api", "--paginate", &url], &asked)?;
-    // `--paginate` prints one JSON array per page, back to back.
-    let mut bodies = Vec::new();
-    for page in serde_json::Deserializer::from_str(&text).into_iter::<Vec<CommentJson>>() {
-        let page = page.with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
-        bodies.extend(
-            page.into_iter().filter(|comment| comment.user.as_ref().is_some_and(|user| user.login == bot)).map(|comment| comment.body),
-        );
-    }
-    Ok(bodies)
+    let by_bot = comments(repo, number)?.filter(|comment| comment.user.as_ref().is_some_and(|user| user.login == bot));
+    Ok(by_bot.map(|comment| comment.body).collect())
 }
 
 /// `text` in a file of its own under the temp dir, and the folder holding it: the caller removes
@@ -532,6 +553,123 @@ pub(crate) fn dispatch(repo: &str, event: &str, jobs: &str, at: &str) -> anyhow:
     let asked = format!("the answer to the event {event} sent to {repo}");
     // `-f` sends the text as it is; `-F` would read one that starts with `@` as a file.
     gh(&["api", "-X", "POST", &url, "-f", &event_type, "-f", &jobs, "-f", &at], &asked).map(|_| ())
+}
+
+/// What `stale-base` reads and writes, for the workflow `workflow` and the pull requests into `branch`.
+pub(crate) struct Stale {
+    pub(crate) repo: String,
+    pub(crate) workflow: String,
+    pub(crate) branch: String,
+    /// The token to write with, when it isn't the one `gh` has.
+    pub(crate) token: Option<String>,
+}
+
+impl Stale {
+    fn runs<T: serde::de::DeserializeOwned>(&self, filter: &str, asked: &str) -> anyhow::Result<Vec<T>> {
+        #[derive(Deserialize)]
+        struct Runs<T> {
+            workflow_runs: Vec<T>,
+        }
+        let url = format!("repos/{}/actions/workflows/{}/runs?{filter}", self.repo, self.workflow);
+        Ok(answer::<Runs<T>>(&url, &format!("{asked} of {} in {}", self.workflow, self.repo))?.workflow_runs)
+    }
+}
+
+impl stale::GitHub for Stale {
+    fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    fn commits(&self) -> anyhow::Result<Vec<stale::Commit>> {
+        let Self { repo, branch, .. } = self;
+        answer(&format!("repos/{repo}/commits?sha={branch}&per_page={}", stale::HISTORY), &format!("the commits of {branch} in {repo}"))
+    }
+
+    fn main_runs(&self) -> anyhow::Result<Vec<stale::MainRun>> {
+        self.runs(&format!("branch={}&event=push&status=completed&per_page=100", self.branch), "the finished pushes")
+    }
+
+    fn parents(&self, sha: &str) -> anyhow::Result<Vec<stale::Commit>> {
+        #[derive(Deserialize)]
+        struct Parents {
+            parents: Vec<stale::Commit>,
+        }
+        let asked = format!("the parents of {} in {}", crate::escaped(sha), self.repo);
+        Ok(answer::<Parents>(&format!("repos/{}/commits/{sha}", self.repo), &asked)?.parents)
+    }
+
+    fn jobs(&self, run: u64) -> anyhow::Result<Vec<stale::Job>> {
+        #[derive(Deserialize)]
+        struct Jobs {
+            jobs: Vec<stale::Job>,
+        }
+        let url = format!("repos/{}/actions/runs/{run}/jobs?per_page=100", self.repo);
+        let pages = pages::<Jobs>(&url, &format!("the jobs of run {run} in {}", self.repo))?;
+        Ok(pages.into_iter().flat_map(|page| page.jobs).collect())
+    }
+
+    fn annotations(&self, job: u64) -> anyhow::Result<Vec<stale::Annotation>> {
+        let url = format!("repos/{}/check-runs/{job}/annotations?per_page=100", self.repo);
+        Ok(pages::<Vec<_>>(&url, &format!("the annotations of job {job} in {}", self.repo))?.into_iter().flatten().collect())
+    }
+
+    fn pulls(&self) -> anyhow::Result<Vec<stale::Pull>> {
+        let url = format!("repos/{}/pulls?state=open&base={}&per_page=100", self.repo, self.branch);
+        let asked = format!("the open pull requests into {} in {}", self.branch, self.repo);
+        Ok(pages::<Vec<_>>(&url, &asked)?.into_iter().flatten().collect())
+    }
+
+    fn pull_runs(&self, head: &str) -> anyhow::Result<Vec<stale::PullRun>> {
+        self.runs(&format!("event=pull_request&head_sha={head}&per_page=20"), &format!("the runs at {head}"))
+    }
+
+    fn comments(&self, pull: u64) -> anyhow::Result<Vec<String>> {
+        Ok(comments(&self.repo, pull)?.map(|comment| comment.body).collect())
+    }
+
+    fn update_branch(&self, pull: u64, head: &str) -> anyhow::Result<()> {
+        let url = format!("repos/{}/pulls/{pull}/update-branch", self.repo);
+        let (head, asked) = (format!("expected_head_sha={head}"), format!("the answer to the update of #{pull} in {}", self.repo));
+        gh_as(self.token.as_deref(), &["api", "-X", "PUT", &url, "-f", &head], &asked).map(|_| ())
+    }
+
+    fn comment(&self, pull: u64, body: &str) -> anyhow::Result<()> {
+        let url = format!("repos/{}/issues/{pull}/comments", self.repo);
+        let (body, asked) = (format!("body={body}"), format!("the answer to the comment on #{pull} in {}", self.repo));
+        gh_as(self.token.as_deref(), &["api", "-X", "POST", &url, "-f", &body], &asked).map(|_| ())
+    }
+}
+
+/// The newest `limit` successful pull request runs of `workflow` that `filter`, more of the query, lets through. GitHub lists
+/// at most 1000.
+pub(crate) fn pull_request_runs(repo: &str, workflow: &str, filter: &str, limit: usize) -> anyhow::Result<Vec<walltime::Run>> {
+    let size = limit.clamp(1, 100);
+    let asked = format!("the successful pull request runs of {workflow} in {repo}");
+    let mut runs = Vec::new();
+    for page in 1..=limit.min(1000).div_ceil(size) {
+        let url =
+            format!("repos/{repo}/actions/workflows/{workflow}/runs?event=pull_request&status=success{filter}&per_page={size}&page={page}");
+        let more = walltime::listed(&gh(&["api", &url], &asked)?).with_context(|| format!("gh: {asked}"))?;
+        let last = more.len() < size;
+        runs.extend(more);
+        if last {
+            break;
+        }
+    }
+    runs.truncate(limit);
+    Ok(runs)
+}
+
+/// The head commit of pull request `pull`.
+pub(crate) fn pull_head(repo: &str, pull: u64) -> anyhow::Result<String> {
+    Ok(answer::<stale::Pull>(&format!("repos/{repo}/pulls/{pull}"), &format!("pull request {pull} in {repo}"))?.head.sha)
+}
+
+/// The times of the jobs of `run`, of the last attempt of each.
+pub(crate) fn job_times(repo: &str, run: u64) -> anyhow::Result<Vec<walltime::Job>> {
+    let asked = format!("the jobs of run {run} in {repo}");
+    let text = gh(&["api", "--paginate", &format!("repos/{repo}/actions/runs/{run}/jobs?filter=latest&per_page=100")], &asked)?;
+    walltime::listed(&text).with_context(|| format!("gh: {asked}"))
 }
 
 /// A bare clone of the repository in a folder of its own, removed when this is dropped.
