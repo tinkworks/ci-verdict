@@ -4091,6 +4091,75 @@ fn a_harness_crate_that_is_a_submodule_runs_when_it_moves() {
     judge("");
 }
 
+/// #129: the folder of a submodule that isn't checked out is empty, so it counted as a crate without harnesses.
+#[test]
+fn a_submodule_that_is_not_checked_out_may_have_a_harness() {
+    let config =
+        "nothing = ['docs/**']\n[check.kani]\nkani = true\npaths = ['Cargo.lock']\n[check.rust]\npaths = ['crates/**', 'apps/**']\n";
+    let files = [("ci-verdict.toml", config), ("crates/a/src/lib.rs", "fn a() {}\n"), ("Cargo.lock", "1\n")];
+    let root = repo_of("kani_absent_submodule", &files);
+    // Only in the index, with an empty folder, as `git submodule deinit` and `actions/checkout` leave it.
+    let point = |place: &str, id: &str| {
+        std::fs::create_dir_all(root.join(place)).expect("mkdir");
+        git(&root, &["update-index", "--add", "--cacheinfo", &format!("160000,{},{place}", id.repeat(40))]);
+        git(&root, &["commit", "-qm", "point"]);
+    };
+    let change = |file: &str, text: &str| {
+        std::fs::write(root.join(file), text).expect("write");
+        git(&root, &["add", file]);
+        git(&root, &["commit", "-qm", "change"]);
+    };
+    let judge = |want: &str| {
+        let (code, out, err) = kani_run(&root, &["kani", "--event", "push", "--base", "HEAD^"]);
+        assert_eq!((code, out), (Some(0), format!("kani={want}\n")), "{err}");
+        assert_eq!(err.contains(&format!("isn't checked out: {want}\n")), !want.is_empty(), "{err}");
+        let (code, out, err) = ci_verdict_err(&root, &["plan", "--check", "kani", "--base", "HEAD^"]);
+        assert_eq!((code, out), (Some(0), format!("kani={}\n", !want.is_empty())), "{err}");
+        assert_eq!(err.contains("isn't checked out: "), !want.is_empty(), "{err}");
+    };
+    // The crate, its `src/`, and a folder under that.
+    for (name, place) in [("m", "crates/m"), ("n", "apps/n/src"), ("a", "crates/a/src/vendored")] {
+        point(place, "1");
+        point(place, "2");
+        assert_eq!(git_line(&root, &["diff", "--name-only", "HEAD^", "HEAD"]), place);
+        judge(name);
+    }
+    // One that holds no crate's `src/` says nothing about harnesses.
+    point("crates/a/vendored", "1");
+    judge("");
+    // A change that has nothing to do with them needs none and is no error.
+    change("ci-verdict.toml", &format!("{config}# x\n"));
+    std::fs::create_dir_all(root.join("docs")).expect("mkdir");
+    change("docs/a.md", "a\n");
+    judge("");
+    // One that every harness runs for names them all.
+    change("Cargo.lock", "2\n");
+    judge("a m n");
+    let (code, out, err) = kani_run(&root, &["kani", "--all"]);
+    assert_eq!((code, out.as_str()), (Some(0), "kani=a m n\n"), "{err}");
+    // What an earlier checkout left in the folder isn't the submodule.
+    std::fs::create_dir_all(root.join("crates/m/src")).expect("mkdir");
+    std::fs::write(root.join("crates/m/src/lib.rs"), "fn m() {}\n").expect("write");
+    judge("a m n");
+    // Checked out, the submodule's own files tell.
+    git(&root.join("crates/m"), &["init", "-q"]);
+    judge("a n");
+}
+
+/// #129: with all of `crates` in a submodule that isn't checked out, there is no name to give.
+#[test]
+fn crates_as_a_submodule_that_is_not_checked_out_is_exit_2() {
+    let root = repo_of("kani_absent_crates", &[("ci-verdict.toml", KANI_CONFIG), ("docs/a.md", "a\n")]);
+    std::fs::create_dir_all(root.join("crates")).expect("mkdir");
+    git(&root, &["update-index", "--add", "--cacheinfo", &format!("160000,{},crates", "1".repeat(40))]);
+    git(&root, &["commit", "-qm", "point"]);
+    for args in [&["kani", "--event", "push", "--base", "HEAD^"][..], &["plan", "--base", "HEAD^"]] {
+        let (code, out, err) = kani_run(&root, args);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+        assert!(err.contains("crates is a submodule that isn't checked out"), "{args:?}: {err}");
+    }
+}
+
 /// #90: a crate's `src/` that is a link, or that a link to the crate leads to through another one, is listed in the commit too.
 #[cfg(unix)]
 #[test]
