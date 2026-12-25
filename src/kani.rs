@@ -14,12 +14,14 @@ pub(crate) struct Harnesses {
     pub(crate) names: Vec<String>,
     /// Those of `names` whose folder, or its `src/`, is a link: git names a change to their files by another path.
     pub(crate) linked: Vec<String>,
+    /// Those of `names` that are there only because a submodule in them isn't checked out, so their files aren't known.
+    pub(crate) absent: Vec<String>,
 }
 
 impl Harnesses {
     fn new(names: Vec<String>, links: &BTreeSet<String>) -> Self {
         let linked = names.iter().filter(|name| links.contains(*name)).cloned().collect();
-        Self { names, linked }
+        Self { names, linked, absent: Vec::new() }
     }
 }
 
@@ -64,19 +66,28 @@ fn text_has_kani(name: &str, text: &str) -> bool {
 /// Every crate with a Kani harness under `crates/*/src` then `apps/*/src` in `root`, sorted by
 /// path within each, by folder name and each once. A crate folder without a `src/` has none, and
 /// a repository with no such folders has none either; a file that isn't UTF-8 or can't be read
-/// holds none, but a folder that can't be read is an error.
-pub(crate) fn harness_crates(root: &Path) -> anyhow::Result<Harnesses> {
+/// holds none, but a folder that can't be read is an error. `absent` are the submodules that aren't checked out: a crate
+/// whose folder or `src/` is one, or has one under its `src/`, may have a harness, so it counts as one that has; with
+/// `crates` or `apps` itself as one there are no names to give, which is an error.
+pub(crate) fn harness_crates(root: &Path, absent: &[String]) -> anyhow::Result<Harnesses> {
+    let mut unknown = Vec::new();
     let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
     let (mut names, mut links): (Vec<String>, BTreeSet<String>) = (Vec::new(), BTreeSet::new());
     for top in ["crates", "apps"] {
         let dir = root.join(top);
+        anyhow::ensure!(
+            !absent.iter().any(|path| path == top),
+            "{top} is a submodule that isn't checked out, so its crates with Kani harnesses can't be told: check it out"
+        );
         let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
         };
+        let hidden: BTreeSet<PathBuf> =
+            absent.iter().filter_map(|path| crate_of(path, top)).map(|name| dir.join(name).join("src")).collect();
         let mut srcs: Vec<PathBuf> = Vec::new();
-        for entry in entries {
+        for entry in entries.into_iter().flatten() {
             // An entry that can't be read says nothing about the folders around it.
             let Ok(entry) = entry else { continue };
             let src = entry.path().join("src");
@@ -87,9 +98,12 @@ pub(crate) fn harness_crates(root: &Path) -> anyhow::Result<Harnesses> {
                 srcs.push(src);
             }
         }
+        srcs.extend(hidden.iter().cloned());
         srcs.sort();
+        srcs.dedup();
         for src in srcs {
-            if !has_harness(&src)? {
+            let seen = src.is_dir() && has_harness(&src)?;
+            if !seen && !hidden.contains(&src) {
                 continue;
             }
             let Some(name) = src.parent().and_then(|crate_dir| crate_dir.file_name()).map(|name| name.to_string_lossy().into_owned())
@@ -97,11 +111,21 @@ pub(crate) fn harness_crates(root: &Path) -> anyhow::Result<Harnesses> {
                 continue;
             };
             if !names.contains(&name) {
+                if !seen {
+                    unknown.push(name.clone());
+                }
                 names.push(name);
             }
         }
     }
-    Ok(Harnesses::new(names, &links))
+    Ok(Harnesses { absent: unknown, ..Harnesses::new(names, &links) })
+}
+
+/// The crate under `top` whose harnesses a submodule at `path` can hold: `path` is its folder, its `src/` or under that.
+fn crate_of<'a>(path: &'a str, top: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(top)?.strip_prefix('/')?;
+    let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    (tail.is_empty() || tail == "src" || tail.starts_with("src/")).then_some(name)
 }
 
 /// Whether any file under `src` has a harness, as [`text_has_kani`] sees it.
@@ -342,6 +366,22 @@ mod tests {
         for path in ["crates/module", "crates/gone"] {
             let err = harness_crates_in_tree(links(&[path]), target, text).expect_err(path).to_string();
             assert!(err.contains(path) && err.contains("can't be read from the commit"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_submodule_holds_the_harnesses_of_the_crate_it_is_in() {
+        for (path, want) in [
+            ("crates/m", Some("m")),
+            ("crates/m/src", Some("m")),
+            ("crates/m/src/deep/vendored", Some("m")),
+            ("crates/m/srcs", None),
+            ("crates/m/vendored", None),
+            ("crates", None),
+            ("apps/m", None),
+            ("cratesx/m", None),
+        ] {
+            assert_eq!(crate_of(path, "crates"), want, "{path}");
         }
     }
 

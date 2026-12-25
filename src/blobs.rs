@@ -62,6 +62,18 @@ pub(crate) fn parse_ls_tree(out: &[u8]) -> anyhow::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// The submodules that `git ls-files -s -z` lists, `<mode> <object> <stage>\t<path>` each, by path.
+pub(crate) fn submodules_in_index(out: &[u8]) -> anyhow::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = record.iter().position(|&b| b == b'\t').context("git ls-files: a record without a tab")?;
+        if record[..tab].starts_with(b"160000 ") {
+            found.push(String::from_utf8_lossy(&record[tab + 1..]).into_owned());
+        }
+    }
+    Ok(found)
+}
+
 fn entry(mode: &str, oid: &str, path: &[u8]) -> anyhow::Result<Entry> {
     ensure!(mode.len() == 6 && mode.bytes().all(|b| b.is_ascii_digit()), "git: `{mode}` isn't a mode");
     ensure!([40, 64].contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit()), "git: `{oid}` isn't an object id");
@@ -188,6 +200,14 @@ mod tests {
             assert!(parse_raw_diff(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
         assert_eq!(parse_raw_diff(b"").expect("empty"), []);
+    }
+
+    #[test]
+    fn the_index_names_its_submodules() {
+        let out = format!("100644 {A} 0\tcrates/a/src/lib.rs\0160000 {A} 0\tcrates/b c\0120000 {A} 0\tapps/c\0");
+        assert_eq!(submodules_in_index(out.as_bytes()).expect("parse"), ["crates/b c"]);
+        assert_eq!(submodules_in_index(b"").expect("empty"), Vec::<String>::new());
+        assert!(submodules_in_index(b"160000 crates/b\0").is_err());
     }
 
     #[test]

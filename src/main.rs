@@ -410,6 +410,9 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
                             let mut plan = steps.plan_with_contents_and_kani(changed, &read, &found.names);
                             if let Some(check) = kani_check.as_ref().and_then(|name| plan.checks.get_mut(name)) {
                                 run_linked(check, &found.linked);
+                                if check.run && !found.absent.is_empty() {
+                                    check.why = format!("{} ({})", check.why, not_checked_out(&found.absent));
+                                }
                             }
                             plan
                         }
@@ -1865,6 +1868,11 @@ fn run_linked(check: &mut ci_verdict::Check, linked: &[String]) {
     }
 }
 
+/// Why these crates count as ones with Kani harnesses.
+fn not_checked_out(absent: &[String]) -> String {
+    format!("counted as having harnesses, as a submodule there isn't checked out: {}", absent.join(" "))
+}
+
 /// Prints the plan, as JSON or as the answers for `check`.
 fn finish(plan: &Plan, check: &[String]) -> anyhow::Result<ExitCode> {
     if check.is_empty() {
@@ -2275,38 +2283,48 @@ fn kani_cmd(
     kani_top()?;
     let event = flag_or_env(event, "EVENT").unwrap_or_default();
     let selected = if all || (paths.is_none() && event.ends_with("_dispatch")) {
-        harness_crates_at(head.as_deref())?.names
+        harness_crates_at(head.as_deref())?
     } else if paths.is_some() || event == "push" {
         kani_changed(&config, &path, paths.as_deref(), base.as_deref(), head.as_deref())?
     } else {
-        Vec::new()
+        kani::Harnesses::default()
     };
-    let line = format!("kani={}\n", selected.join(" "));
+    let line = format!("kani={}\n", selected.names.join(" "));
     append_output(&line)?;
     print!("{line}");
+    let absent: Vec<String> = selected.absent.into_iter().filter(|name| selected.names.contains(name)).collect();
+    if !absent.is_empty() {
+        eprintln!("ci-verdict: kani: {}", escaped(&not_checked_out(&absent)));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
 /// The harness crates that a change needs: every one where `plan` would run everything, and also where a strict config
 /// makes it refuse the change, and always those that are links. It judges the files that `plan` judges, but scopes no workflow change to a job.
-fn kani_changed(config: &Config, path: &Path, paths: Option<&Path>, base: Option<&str>, head: Option<&str>) -> anyhow::Result<Vec<String>> {
+fn kani_changed(
+    config: &Config,
+    path: &Path,
+    paths: Option<&Path>,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> anyhow::Result<kani::Harnesses> {
     let every = harness_crates_at(head)?;
     let own = in_work_tree(path)?;
     let is_own = |p: &String| own.iter().any(|own| own.starts_with(p));
     let changed = match compare(paths, base, head, &is_own)? {
         Compared::Files { changed, unsure, .. } if everything(&changed, unsure, &is_own).is_none() => changed,
-        Compared::Everything(_) | Compared::Files { .. } => return Ok(every.names),
+        Compared::Everything(_) | Compared::Files { .. } => return Ok(every),
     };
     let mut steps = config.steps(&changed);
     // `plan` spends steps on this too, so it can run out of them where a list alone wouldn't.
     if config.strict() && !uncovered(&mut steps, changed.clone(), &is_own).is_ok_and(|none| none.is_empty()) {
-        return Ok(every.names);
+        return Ok(every);
     }
     let mut needed = steps.kani_crates(&changed, &every.names);
     // As `run_linked` for `plan`.
-    let linked: Vec<String> = every.linked.into_iter().filter(|name| !needed.contains(name)).collect();
+    let linked: Vec<String> = every.linked.iter().filter(|name| !needed.contains(name)).cloned().collect();
     needed.extend(linked);
-    Ok(needed)
+    Ok(kani::Harnesses { names: needed, ..every })
 }
 
 /// The top of the work tree, where the harness crates live.
@@ -2344,7 +2362,14 @@ fn harness_crates_at(head: Option<&str>) -> anyhow::Result<kani::Harnesses> {
             // A file that isn't UTF-8 holds no harness, as in the checkout.
             kani::harness_crates_in_tree(entries, target, |oid| Ok(blobs.read(oid, None)?.and_then(|bytes| String::from_utf8(bytes).ok())))
         }
-        _ => kani::harness_crates(&top),
+        _ => {
+            let out = git_in(&top, &["ls-files", "-s", "-z", "--", "crates", "apps"])?;
+            ensure!(out.status.success(), "git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+            // A submodule that is checked out has a `.git`. Without one, what else is in the folder isn't the submodule's.
+            let mut absent = blobs::submodules_in_index(&out.stdout)?;
+            absent.retain(|path| !top.join(path).join(".git").exists());
+            kani::harness_crates(&top, &absent)
+        }
     }
 }
 
