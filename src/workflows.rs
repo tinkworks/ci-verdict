@@ -8,6 +8,8 @@
 //! with the same key twice is an error. What it leaves as a `BadValue` -- an alias to nothing, a
 //! scalar that didn't parse under its tag -- is refused here wherever a judged field holds one.
 
+pub(crate) mod dispatch;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 

@@ -367,6 +367,34 @@ appended to the file `--report` or else `$REPORT` names. The `result=` line goes
 `$GITHUB_OUTPUT` names, so a later step or job can read it. A `broken` one also prints an `::error` line with the reason. A
 step that ends before there is a result, such as one that couldn't install the tool, writes none: treat that as `broken` too.
 
+`flaky` names the tests that failed and then passed on a retry, from nextest's JUnit report, so that a retry stays visible:
+
+```bash
+ci-verdict flaky                        # reads target/nextest/ci/junit.xml
+ci-verdict flaky --fail report.xml      # exit 1 when a test is flaky, as with FLAKY_FAIL=1
+```
+
+It prints a `::warning` line for each, and appends a list to the file `$GITHUB_STEP_SUMMARY` names, or prints that too. A report
+that is missing, cut short or without a test is exit 2, as it says nothing about the tests: run the step only when the tests ran.
+
+`dispatch` runs some jobs of a workflow at one commit, by a `repository_dispatch` event. That takes only write access to the
+contents, where `gh workflow run` takes it to the actions:
+
+```bash
+ci-verdict dispatch --list                          # each event, and the jobs it can be asked for; sends nothing
+ci-verdict dispatch ci lint,test <sha>              # those jobs of the workflow that takes the event `ci`
+ci-verdict dispatch stress all my-branch            # a workflow that runs whole
+```
+
+The events and the jobs come from the workflows of the checkout (`--dir`), so there is no table to keep; GitHub runs those of the
+default branch. The payload is `jobs` and `ref`, and a workflow must read `github.event.client_payload.ref`. Its jobs, or their
+steps, pick themselves by an `if:` that has
+`contains(format(',{0},', github.event.client_payload.jobs), ',lint,')`, or `format(',{0},', matrix.id)` in place of `',lint,'`,
+and that looks for `'all'` too. The `if:` can be in a workflow of the same repository that the job calls with an input. A job no
+workflow knows is exit 2 and nothing is sent, as that run would skip everything and be green. Where the jobs are picked in another
+way, `dispatch` sends the event and says on stderr that it can't tell. Exit 0 means that GitHub took the event, not that the run
+passed. The repository is `--repo`, else `$GH_REPO`, else the remote `origin`.
+
 `main` helps find the merge that broke main. Give it the last green commit and the log of each failed job, as
 `JOB=FILE`; it needs no network:
 
@@ -559,9 +587,9 @@ too, and `judge` is `result`. Paths and configs can come from strangers: [the do
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Planned, or green; or a clean `audit`; or a finished `explain` report, whatever its verdict |
-| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job; or `audit` found advisories |
-| 2 | Can't decide: an `audit` that couldn't run, a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
+| 0 | Planned, or green; or a clean `audit`; or no flaky test, or `flaky` without `--fail`; or GitHub took the event of `dispatch`; or a finished `explain` report, whatever its verdict |
+| 1 | Red: a check failed, was cancelled, or was planned and didn't run; or a required check might not report (`workflows`); or `gate` is red, including a dispatch that skipped every job; or `audit` found advisories; or `flaky --fail` found a flaky test |
+| 2 | Can't decide: an `audit` that couldn't run, a JUnit report `flaky` can't read, an event `dispatch` didn't send, a bad config, a file without a rule when the config is strict, an unknown commit, a missing or empty file, a workflow `workflows` can't read or parse or a required check no job of them posts by its name, or one whose `continue-on-error:`, or that of a job it needs, comes from a matrix and can't be told, a nextest Summary that can't be read (a stress run) or doesn't match the failed tests, an `explain-issue` with a bad run id, a missing `--repo` or `--watch`, an unreadable or empty report, or `gate`'s `needs` can't be read or parsed, is empty, or has a job with no result or one GitHub doesn't name. `main` only exits 0 or 2; `explain` also exits 2 when it refuses a run or stops partway, after printing what it has |
 
 ## Limits
 

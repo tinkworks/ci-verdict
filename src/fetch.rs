@@ -524,6 +524,16 @@ pub(crate) fn close_issue(repo: &str, number: u64, comment: &str) -> anyhow::Res
     gh(&["issue", "close", &n, "--repo", repo, "--comment", comment], &asked).map(|_| ())
 }
 
+/// Sends the `repository_dispatch` event `event` to `repo`, asking for `jobs` at the commit or branch `at`.
+pub(crate) fn dispatch(repo: &str, event: &str, jobs: &str, at: &str) -> anyhow::Result<()> {
+    let url = format!("repos/{repo}/dispatches");
+    let (event_type, jobs) = (format!("event_type={event}"), format!("client_payload[jobs]={jobs}"));
+    let at = format!("client_payload[ref]={at}");
+    let asked = format!("the answer to the event {event} sent to {repo}");
+    // `-f` sends the text as it is; `-F` would read one that starts with `@` as a file.
+    gh(&["api", "-X", "POST", &url, "-f", &event_type, "-f", &jobs, "-f", &at], &asked).map(|_| ())
+}
+
 /// A bare clone of the repository in a folder of its own, removed when this is dropped.
 pub(crate) struct Clone {
     dir: PathBuf,
