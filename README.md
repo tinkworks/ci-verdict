@@ -328,9 +328,11 @@ other jobs aren't looked at: many set up a cache, and a later step reads their o
 
 A required check that no job of the workflows posts by that name is 2 too, one line each, as nothing was judged
 for it: a misspelled name, the default `ci` where the check is called something else, or a check posted from
-outside these workflows (a GitHub App), which the command can't judge. Some jobs' check names aren't written in
+outside these workflows (a GitHub App), which the command can't judge. GitHub prints a bare number: `name: 1.10`
+posts the check `1.1`, and `name: '1.10'` posts `1.10`. Some jobs' check names aren't written in
 their workflow: a `name:` with `${{ }}`, other than `${{ matrix.<key> }}` or `${{ matrix.<key>.<key> }}` in a job with a matrix; a `uses:` of a
-reusable workflow, whose checks are named `<caller> / <called job>`; and a matrix the command can't expand
+reusable workflow, whose checks are named `<caller> / <called job>`; a `name:` that is a bare number and that GitHub may print
+another way, as below; and a matrix the command can't expand
 exactly. That is one with an expression in it (`${{ fromJSON(…) }}`) anywhere but in a value of an `exclude` entry, or where that may
 leave out every job; a `strategy:` not written as a
 mapping; a number of more than 15 digits, one GitHub prints with an exponent (`1e15`), `-0` or `.inf`; a value nested more than 8 deep;
