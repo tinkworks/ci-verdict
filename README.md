@@ -289,7 +289,7 @@ A job with a `strategy:` matrix posts one check for each job the matrix makes, a
 that is required. The command makes them as GitHub's runner does: every combination of the values of the
 matrix's lists, less each that an `exclude` entry matches (in part is enough); an `include` entry adds its other
 values to each combination whose lists' values it matches, and one that matches none is a job of its own.
-Strings compare without regard to case, values of different types compare as numbers (`1` equals `'1'` and `true`), and keys are
+Strings compare without regard to case (`é` equals `É`, but `ı` isn't `i`), values of different types compare as numbers (`1` equals `'1'` and `true`), and keys are
 read without case. A list or a mapping in a list (`node: [{version: 20, env: x}]`) is compared value by value. Each job is named by the job's `name:` with
 each `${{ matrix.<key> }}` replaced by its value, or else by the job's `name:` or id followed by its values:
 `test (Linux, 1)`, where the values an `include` entry adds to a combination don't appear, a job of an `include`
@@ -332,8 +332,8 @@ reusable workflow, whose checks are named `<caller> / <called job>`; and a matri
 exactly. That is one with an expression in it (`${{ fromJSON(…) }}`) anywhere but in a value of an `exclude` entry, or where that may
 leave out every job; a `strategy:` not written as a
 mapping; a number of more than 15 digits, one GitHub prints with an exponent (`1e15`), `-0` or `.inf`; a value nested more than 8 deep;
-a key that isn't a name in ASCII; a tag or a merge key; a comparison of texts that differ only in the case of letters outside ASCII
-(`é` and `É`), of a number with a text of more than 15 digits, or of a list with a mapping; what GitHub refuses (an empty list or entry, an `exclude` key that isn't a list, a key twice); a
+a key that isn't a name in ASCII; a tag or a merge key; a comparison of texts that differ only in the case of letters
+new in Unicode 18, of a number with a text of more than 15 digits, or of a list with a mapping; what GitHub refuses (an empty list or entry, an `exclude` key that isn't a list, a key twice); a
 `${{ matrix.<key> }}` that one of its jobs doesn't have, or that is null, a list or a mapping there; a `name:` with an expression that
 comes out empty, with spaces around it, or longer than 100 characters; or
 more than 256 jobs, GitHub's limit, more than 256 `include` or `exclude` entries, or more than 262,144 steps to

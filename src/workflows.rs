@@ -806,22 +806,29 @@ impl Value {
     }
 }
 
-/// Whether two texts are equal without case, as .NET's `OrdinalIgnoreCase` compares them: one character with
-/// one, by its upper case. `None` when they differ only in the case of characters outside ASCII: which of
-/// those .NET pairs depends on its version and how it is set up, and the runner's source doesn't say.
+/// Whether two texts are equal without case, as GitHub compares them: one character with one. The runner's
+/// source says `OrdinalIgnoreCase`, whose pairs outside ASCII depend on the version of .NET, so they were
+/// measured on GitHub on 2026-12-25, with a matrix whose `exclude` left out each pair that is equal: those that
+/// are the same in upper case by way of lower case, but for the dotless `ı`, which is neither `i` nor `I`.
+/// `None` when they differ only in the case of letters new in Unicode 18: GitHub didn't pair those then, and
+/// will with a newer .NET.
 fn equal_without_case(a: &str, b: &str) -> Option<bool> {
-    // Upper case by way of lower case, so that any two characters some system could pair are the same here.
-    let folded = |c: char| c.to_lowercase().flat_map(char::to_uppercase).collect::<String>();
+    let folded = |c: char| c.to_lowercase().flat_map(char::to_uppercase);
     let (mut left, mut right) = (a.chars(), b.chars());
     let mut sure = true;
     loop {
         match (left.next(), right.next()) {
             (None, None) => return sure.then_some(true),
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => {}
-            (Some(a), Some(b)) if !(a.is_ascii() && b.is_ascii()) && folded(a) == folded(b) => sure = false,
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) if a != 'ı' && b != 'ı' && folded(a).eq(folded(b)) => sure &= !(new_letter(a) || new_letter(b)),
             _ => return Some(false),
         }
     }
+}
+
+/// Whether `c` is one of the letters with an upper or lower case that Unicode 18 brought.
+fn new_letter(c: char) -> bool {
+    matches!(c, '\u{a7dd}' | '\u{a7e2}' | '\u{ab6c}' | '\u{ab6d}' | '\u{1df40}'..='\u{1df95}')
 }
 
 /// `text` loaded again with each scalar left as written.
@@ -2748,7 +2755,7 @@ jobs:
             ("    strategy:\n      matrix:\n        os: [[a]]\n        exclude:\n          - os: {a: b}\n", "a list with a mapping"),
             ("    name: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [{a: b}]\n", "null, a list or a mapping"),
             ("    name: ${{ matrix.os.c }}\n    strategy:\n      matrix:\n        os: [{a: b}]\n", "matrix.os.c, which one"),
-            ("    strategy:\n      matrix:\n        os: [é]\n        include:\n          - os: É\n", "without case"),
+            ("    strategy:\n      matrix:\n        os: [\u{1df40}]\n        include:\n          - os: \u{1df41}\n", "without case"),
             // What GitHub itself refuses.
             ("    strategy:\n      matrix:\n        os: [a]\n        exclude:\n          - v: 1\n", "isn't one of its lists"),
             ("    strategy:\n      matrix:\n        os: [a]\n        include:\n          - {}\n", "an include entry is empty"),
@@ -2848,7 +2855,7 @@ jobs:
     }
 
     #[test]
-    fn text_outside_ascii_is_told_apart_unless_only_its_case_differs() {
+    fn text_outside_ascii_compares_without_case_as_github_compares_it() {
         for (a, b, equal) in [
             ("é", "é", Some(true)),
             ("éA", "éa", Some(true)),
@@ -2857,17 +2864,56 @@ jobs:
             ("é", "éé", Some(false)),
             ("日本", "日光", Some(false)),
             ("éa", "Éb", Some(false)),
-            ("é", "É", None),
-            // Pairs that not every system makes.
-            ("k", "\u{212a}", None),
-            ("s", "ſ", None),
-            ("i", "ı", None),
-            ("ß", "ẞ", None),
-            ("ϴ", "ϑ", None),
+            ("é", "É", Some(true)),
+            ("k", "\u{212a}", Some(true)),
+            ("s", "ſ", Some(true)),
+            ("ß", "ẞ", Some(true)),
+            ("ß", "ss", Some(false)),
+            ("ϴ", "ϑ", Some(true)),
+            ("ς", "Σ", Some(true)),
+            ("ǆ", "ǅ", Some(true)),
+            ("ᾀ", "ᾈ", Some(true)),
+            ("\u{390}", "\u{1fd3}", Some(true)),
+            ("\u{10428}", "\u{10400}", Some(true)),
+            // Neither the dotless nor the dotted one is an ASCII one.
+            ("i", "ı", Some(false)),
+            ("I", "ı", Some(false)),
+            ("i", "İ", Some(false)),
+            ("I", "İ", Some(false)),
+            ("ı", "ı", Some(true)),
+            // New in Unicode 18, which GitHub doesn't pair yet.
+            ("\u{1df40}", "\u{1df41}", None),
+            ("ß", "\u{1df95}", None),
+            ("\u{1df40}a", "\u{1df41}b", Some(false)),
+            ("\u{1df40}", "\u{1df40}", Some(true)),
         ] {
             assert_eq!(equal_without_case(a, b), equal, "{a} {b}");
             assert_eq!(equal_without_case(b, a), equal, "{b} {a}");
         }
+        // In a matrix: the job that `exclude` names in the other case is left out, and `include` finds its job.
+        assert_eq!(matrix("        v: [é, x]\n        exclude:\n          - v: É\n"), names(&["test (x)"]));
+        assert_eq!(matrix("        v: [é]\n        include:\n          - {v: É, w: 1}\n"), names(&["test (é)"]));
+        assert_eq!(matrix("        v: [i, x]\n        exclude:\n          - v: ı\n"), names(&["test (i)", "test (x)"]));
+    }
+
+    /// The pairs come from Rust's tables of letters. When a new Rust brings more, this fails: measure those on
+    /// GitHub (a matrix with one, and the other in its `exclude`), and add what it doesn't pair to `new_letter`.
+    #[test]
+    fn every_pair_of_letters_that_differ_in_case_was_measured_on_github() {
+        let mut classes: BTreeMap<String, Vec<char>> = BTreeMap::new();
+        for c in (0..=0x0010_ffff).filter_map(char::from_u32).filter(|c| c.to_lowercase().ne([*c]) || c.to_uppercase().ne([*c])) {
+            classes.entry(c.to_lowercase().flat_map(char::to_uppercase).collect()).or_default().push(c);
+        }
+        let (mut measured, mut new) = (0, 0);
+        for class in classes.values().filter(|class| class.iter().any(|c| !c.is_ascii())) {
+            for (i, a) in class.iter().enumerate() {
+                for b in &class[i + 1..] {
+                    *(if new_letter(*a) || new_letter(*b) { &mut new } else { &mut measured }) += 1;
+                }
+            }
+        }
+        // Those with `ı` are among the first, and were measured not to be equal.
+        assert_eq!((measured, new), (1524, 22));
     }
 
     #[test]
