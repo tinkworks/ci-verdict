@@ -57,6 +57,8 @@ struct Job<'a> {
     needs: Vec<String>,
     /// Why `checks` is `None`.
     why: String,
+    /// Why GitHub may post another name than `check`, for a `name:` that is a bare number.
+    odd_name: Option<String>,
     /// For a `continue-on-error:` that is one value of its matrix, what it is for each of `checks`.
     tolerated: Option<BTreeMap<String, Tolerated>>,
     /// For the same, the worst of all jobs of its matrix, also when `checks` is `None` for its name.
@@ -260,20 +262,29 @@ fn jobs_of<'a>(
                 unexpanded,
                 needs,
                 why: String::new(),
+                odd_name: None,
                 tolerated: None,
                 worst: None,
                 fields,
             });
         }
     }
-    // A matrix's values are read again as written, and only when a job has a strategy.
-    let raw = if jobs.iter().any(|job| field(&job.fields, "strategy").is_some_and(|node| !is_null(node))) {
+    // A matrix's values and a name that is a number are read again as written, and only when a job has one.
+    let raw = if jobs.iter().any(|job| field(&job.fields, "strategy").is_some_and(|node| !is_null(node)) || may_be_number(job)) {
         Some(load_as_written(text))
     } else {
         None
     };
     let written = raw.as_ref().map(|docs| docs.as_ref().map_err(Clone::clone).and_then(|docs| written_jobs(docs)));
     for job in &mut jobs {
+        if may_be_number(job)
+            && let Some(written) = &written
+        {
+            let jobs = written.as_ref().map_err(Clone::clone);
+            let job_node = jobs.and_then(|jobs| jobs.get(job.id.as_str()).ok_or_else(|| "its name can't be read as written".to_owned()));
+            let name = job_node.and_then(|node| written_field(node, "name", "the job")).and_then(|node| matrix_scalar(node, "its name"));
+            job.odd_name = name.err();
+        }
         let matrix = matrix_of(file, job, written.as_ref());
         if let (Ok(Some(matrix)), Some(key)) = (&matrix, tolerance_key(job)) {
             job.worst = (0..matrix.combos.len()).map(|i| tolerated_by_job(key, matrix, i)).max();
@@ -293,6 +304,13 @@ fn jobs_of<'a>(
         }
     }
     Ok((jobs, unknown))
+}
+
+/// Whether the `name:` of `job` may be a number to GitHub, which then posts it as .NET prints that: `1.10` as `1.1`. Quoted,
+/// it is a text, which only the workflow as written tells.
+fn may_be_number(job: &Job<'_>) -> bool {
+    let node = field(&job.fields, "name").map(plain);
+    matches!(node, Some(Yaml::Value(Scalar::Integer(_) | Scalar::FloatingPoint(_)))) || number(&job.check) != Number::No
 }
 
 /// The line for `job`, whose checks only GitHub knows, when it is written with the name of the required check `check` and
@@ -349,6 +367,13 @@ enum Part<'a> {
 /// Whether `job`, whose checks only GitHub knows, may post the check `name`, by what is written of its name. The answer
 /// is no only where the written text rules it out.
 fn may_post(job: &Job<'_>, name: &str) -> bool {
+    if job.odd_name.is_some() {
+        // However GitHub prints a number: `1E+15`, `-Infinity`, `NaN`. A matrix or a call only adds to its end.
+        let name = name.trim_start().to_lowercase();
+        return name.starts_with(|c: char| c.is_ascii_digit() || "-\u{221e}".contains(c))
+            || name.starts_with("inf")
+            || name.starts_with("nan");
+    }
     // What GitHub does with a blank name isn't documented: it may take the id, as without a name.
     let written = if job.check.trim().is_empty() { &job.id } else { &job.check };
     let (mut own, mut rest) = (Vec::new(), written.as_str());
@@ -553,6 +578,9 @@ fn matrix_of(file: &str, job: &Job<'_>, written: Option<&Result<BTreeMap<&str, &
 fn checks_of(job: &Job<'_>, matrix: Result<Option<Matrix>, String>) -> Result<Posts, String> {
     if field(&job.fields, "uses").is_some() {
         return Err("it calls a reusable workflow, whose checks are named `<caller> / <called job>`".to_owned());
+    }
+    if let Some(why) = &job.odd_name {
+        return Err(why.clone());
     }
     if let Some(matrix) = matrix? {
         let names = matrix_names(&job.check, &matrix)?;
@@ -2239,6 +2267,57 @@ mod tests {
         }
     }
 
+    /// GitHub's runner reads a bare number as a double, and prints that with 15 digits: `NumberToken` in actions/runner.
+    #[test]
+    fn a_name_that_is_a_bare_number_is_posted_as_github_prints_it() {
+        let read = |name: &str, more: &str, required: &str| {
+            let text = format!("on: pull_request\njobs:\n  j:\n    name: {name}\n{more}    runs-on: x\n");
+            let required = [required.to_owned()];
+            let mut posters = Posters::default();
+            add_posters("w.yml", &text, &required, &mut posters).expect("read");
+            let judged = super::problems("w.yml", &text, &required, &[], false, &posters).expect("read");
+            let count = &posters.0[&required[0]];
+            (judged.posted.contains(&required[0]), judged.unknown.join(""), count.surely, count.maybe)
+        };
+        for (name, posted) in [
+            ("123", "123"),
+            ("1.10", "1.1"),
+            ("1.0", "1"),
+            ("010", "10"),
+            ("+1", "1"),
+            ("1e3", "1000"),
+            ("0x10", "16"),
+            ("0.0001", "0.0001"),
+            ("100000000000000", "100000000000000"),
+            // Texts.
+            ("'1.10'", "1.10"),
+            ("'1000000000000000'", "1000000000000000"),
+            ("1.20.1", "1.20.1"),
+        ] {
+            assert_eq!(read(name, "", posted), (true, String::new(), 1, 0), "{name}");
+        }
+        assert!(!read("1.10", "", "1.10").0);
+        let matrix = "    strategy:\n      matrix:\n        n: [1]\n";
+        assert_eq!(read("1.10", matrix, "1.1 (1)"), (true, String::new(), 1, 0));
+        for (name, written, github) in [
+            ("1000000000000000", "1000000000000000", "1E+15"),
+            ("0.00001", "0.00001", "1E-05"),
+            ("1.2345678901234567", "1.2345678901234567", "1.23456789012346"),
+            ("99999999999999999999", "99999999999999999999", "1E+20"),
+            ("0x80000000", "2147483648", "-2147483648"),
+            (".inf", "inf", "Infinity"),
+            (".nan", "NaN", "NaN"),
+            ("-0.0", "-0", "-0"),
+        ] {
+            let why = format!("w.yml job j (its name is the number {name}, which GitHub may print another way)");
+            for required in [written, github] {
+                assert_eq!(read(name, "", required), (false, why.clone(), 0, 1), "{name}: {required}");
+            }
+            assert_eq!(read(name, matrix, &format!("{github} (1)")), (false, why.clone(), 0, 1), "{name}");
+            assert_eq!(read(name, "", "ci"), (false, why, 0, 0), "{name}");
+        }
+    }
+
     /// GitHub skips a matrix job before it expands the matrix, and posts its name as written.
     #[test]
     fn a_matrix_job_that_can_be_skipped_may_post_its_name_unexpanded() {
@@ -2601,6 +2680,7 @@ jobs:
             unexpanded: Vec::new(),
             needs: Vec::new(),
             why: String::new(),
+            odd_name: None,
             tolerated: None,
             worst: None,
             fields,
