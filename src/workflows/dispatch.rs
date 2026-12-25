@@ -253,8 +253,8 @@ impl Reader<'_> {
 }
 
 /// The names that the condition `text` looks for among the jobs asked for, and whether it looks for `all` too. `None` when
-/// it isn't read here: one of its `contains(` has neither shape or searches something else, it compares something else with
-/// `all`, or being asked for may be what skips the job.
+/// it isn't read here: one of its `contains(` has neither shape, it looks for a name only in something else or needs it there
+/// too, or being asked for may be what skips the job.
 fn names_in(text: &str, matrix: Option<&Matrix>, inputs: &BTreeSet<String>) -> Option<(Vec<String>, bool)> {
     // What is between quotes is every second piece.
     let pieces: Vec<&str> = text.split('\'').collect();
@@ -264,6 +264,9 @@ fn names_in(text: &str, matrix: Option<&Matrix>, inputs: &BTreeSet<String>) -> O
         return None;
     }
     let (mut names, mut all, mut found) = (Vec::new(), false, 0);
+    // What is looked for, and where in `text`: among the jobs asked for, and in something else, where it is never found.
+    let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
+    let place = |i: usize| pieces[..i].iter().map(|piece| piece.len() + 1).sum::<usize>();
     for (i, quoted) in pieces.iter().enumerate().skip(1).step_by(2) {
         let (before, after) = (pieces[i - 1].trim_end(), pieces.get(i + 1)?.trim_start());
         if *quoted == "all" {
@@ -282,45 +285,79 @@ fn names_in(text: &str, matrix: Option<&Matrix>, inputs: &BTreeSet<String>) -> O
             };
             if let Some(operand) = compared {
                 // `inputs.jobs == 'all'` is false for this event unless the input holds the jobs asked for.
-                if !asks(&operand?, inputs) {
-                    return None;
+                if asks(&operand?, inputs) {
+                    here.push(("all", place(i)));
+                    all = true;
+                } else {
+                    elsewhere.push(("all", place(i)));
                 }
-                all = true;
             }
             continue;
         }
         let Some(inner) = quoted.strip_prefix(',').and_then(|rest| rest.strip_suffix(',')) else {
             continue;
         };
-        // As with `==`: what is searched must hold the jobs asked for, or the name is never found in it.
-        let searched = || {
-            let left = pieces[..i].join("'");
-            let start = left.to_ascii_lowercase().rfind("contains(")?;
-            asks(&left[start..], inputs).then_some(())
+        let from_matrix = if inner == "{0}" {
+            after.strip_prefix(',')?.split_once(')').map(|(argument, _)| argument.trim()).filter(|key| matrix_key(key).is_some())
+        } else {
+            None
         };
-        if inner == "all" {
-            searched()?;
-            all = true;
-            found += 1;
-        } else if is_name(inner) {
-            searched()?;
-            names.push(inner.to_owned());
-            found += 1;
-        } else if inner == "{0}"
-            && let Some((argument, _)) = after.strip_prefix(',')?.split_once(')')
-            && matrix_key(argument.trim()).is_some()
-        {
-            searched()?;
-            let (matrix, template) = (matrix?, format!("${{{{ {} }}}}", argument.trim()));
+        if from_matrix.is_none() && !is_name(inner) {
+            continue;
+        }
+        found += 1;
+        // As with `==`: what is searched must hold the jobs asked for.
+        let left = pieces[..i].join("'");
+        let start = left.to_ascii_lowercase().rfind("contains(")?;
+        let looked_for = (from_matrix.unwrap_or(inner), place(i));
+        if !asks(&left[start..], inputs) {
+            elsewhere.push(looked_for);
+            continue;
+        }
+        here.push(looked_for);
+        if let Some(key) = from_matrix {
+            let (matrix, template) = (matrix?, format!("${{{{ {key} }}}}"));
             for (combo, sure) in &matrix.combos {
                 names.push(put_in(&template, matrix, combo).ok().filter(|name| *sure && is_name(name))?);
             }
-            found += 1;
+        } else if inner == "all" {
+            all = true;
+        } else {
+            names.push(inner.to_owned());
         }
+    }
+    // One in something else takes nothing away where the same name among the jobs asked for is enough without it.
+    let enough = |(name, at): &(&str, usize)| here.iter().any(|(other, place)| other == name && alternatives(&pieces, *at, *place));
+    if !elsewhere.iter().all(enough) {
+        return None;
     }
     // Without a name it has to be only `jobs == 'all'`: any other text it compares may be a job.
     let only_all = all && pieces.iter().skip(1).step_by(2).all(|quoted| *quoted == "all");
     ((found > 0 || only_all) && found == code.matches("contains(").count()).then_some((names, all))
+}
+
+/// Whether an `||` joins the places `a` and `b` of the text that `pieces` is split from at its quotes, so that one of them is
+/// enough: it stands between them, in the innermost parentheses that hold both.
+fn alternatives(pieces: &[&str], a: usize, b: usize) -> bool {
+    let (mut depth, mut outermost, mut joined, mut at) = (0_i64, 0, false, 0);
+    for (i, piece) in pieces.iter().enumerate() {
+        for (offset, byte) in piece.bytes().enumerate().filter(|_| i % 2 == 0) {
+            if !(a.min(b)..a.max(b)).contains(&(at + offset)) {
+                continue;
+            }
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b'|' if depth == outermost => joined = true,
+                _ => {}
+            }
+            if depth < outermost {
+                (outermost, joined) = (depth, false);
+            }
+        }
+        at += piece.len() + 1;
+    }
+    joined
 }
 
 /// What the end of `text` is one operand of: a name with dots, or what is between parentheses. `None` for anything else, also
@@ -493,7 +530,7 @@ mod tests {
             "(inputs.jobs || 'all') == 'all'",
             "'all' == (inputs.jobs)",
             "matrix.scope == 'all'",
-            "github.event.client_payload.jobs == 'all' || inputs.jobs == 'all'",
+            "github.event.client_payload.jobs == 'all' && inputs.jobs == 'all'",
             // The parenthesis between quotes hides where the operand starts.
             "(github.event.client_payload.ref || ')') == 'all'",
         ] {
@@ -531,6 +568,40 @@ mod tests {
         };
         assert_eq!(step("github.event.client_payload.jobs").check("ci", "x").expect("sent"), None);
         assert!(step("inputs.jobs").check("ci", "x").expect("sent").is_some());
+    }
+
+    /// From the review of #141: a workflow with both triggers may look in each place on its own. The one that is empty here
+    /// takes nothing away, unless the job needs it too.
+    #[test]
+    fn a_name_that_is_also_looked_for_elsewhere_is_still_read() {
+        let given = "contains(format(',{0},', inputs.jobs), ',a,')";
+        let asked = "contains(format(',{0},', github.event.client_payload.jobs), ',a,')";
+        let all = "github.event.client_payload.jobs == 'all'";
+        let of = |condition: &str| table(&[("ci.yml", &takes("ci", &format!("  a:\n    if: \"{condition}\"\n    {CHECKOUT}\n")))]);
+        for condition in [
+            format!("{given} || {asked} || {all}"),
+            format!("{asked} || {all} || {given}"),
+            format!("{given} || inputs.jobs == 'all' || {asked} || {all}"),
+            format!("github.event_name != 'push' && (({given}) || {asked} || {all})"),
+            format!("(github.ref == ')' && {given}) || ({asked} || {all})"),
+        ] {
+            let read = of(&condition);
+            assert_eq!(read.lines(), ["ci a,all"], "{condition}");
+            assert_eq!(read.check("ci", "a").expect("sent"), None, "{condition}");
+            assert_eq!(read.check("ci", "all").expect("sent"), None, "{condition}");
+            assert!(read.check("ci", "typo").is_err(), "{condition}");
+        }
+        for condition in [
+            format!("{asked} && {given} || {all}"),
+            format!("({asked} || {all}) && ({given} || inputs.jobs == 'all')"),
+            format!("{asked} && ({given} || inputs.force) || {all}"),
+            // The `||` between quotes, or inside the `contains(`, joins nothing.
+            format!("{asked} && github.ref != '||' && {given} || {all}"),
+            format!("{asked} && contains(format(',{{0}},', inputs.jobs || 'x'), ',a,') || {all}"),
+        ] {
+            let doubt = of(&condition).check("ci", "a").expect("sent");
+            assert!(doubt.is_some(), "{condition}: no doubt");
+        }
     }
 
     #[test]
