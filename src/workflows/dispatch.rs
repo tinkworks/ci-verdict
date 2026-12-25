@@ -238,7 +238,7 @@ impl Reader<'_> {
         let Yaml::Value(Scalar::String(text)) = plain(node) else {
             return self.open(format!("{what} has an if: that can't be read"));
         };
-        let Some((names, all)) = names_in(text, matrix) else {
+        let Some((names, all)) = names_in(text, matrix, inputs) else {
             return self.open(format!("{what} picks them by an if: that isn't read here"));
         };
         for name in &names {
@@ -253,8 +253,9 @@ impl Reader<'_> {
 }
 
 /// The names that the condition `text` looks for among the jobs asked for, and whether it looks for `all` too. `None` when
-/// it isn't read here: one of its `contains(` has neither shape, or being asked for may be what skips the job.
-fn names_in(text: &str, matrix: Option<&Matrix>) -> Option<(Vec<String>, bool)> {
+/// it isn't read here: one of its `contains(` has neither shape, it compares something else with `all`, or being asked for may
+/// be what skips the job.
+fn names_in(text: &str, matrix: Option<&Matrix>, inputs: &BTreeSet<String>) -> Option<(Vec<String>, bool)> {
     // What is between quotes is every second piece.
     let pieces: Vec<&str> = text.split('\'').collect();
     let code = pieces.iter().step_by(2).copied().collect::<Vec<_>>().join("''").to_ascii_lowercase();
@@ -270,7 +271,22 @@ fn names_in(text: &str, matrix: Option<&Matrix>) -> Option<(Vec<String>, bool)> 
                 return None;
             }
             // The one in `jobs || 'all'` only stands in for jobs that aren't given.
-            all |= before.ends_with("==") || after.starts_with("==");
+            let compared = if before.ends_with("==") {
+                let left = pieces[..i].join("'");
+                Some(operand_before(left.trim_end().trim_end_matches('=')).map(str::to_owned))
+            } else if after.starts_with("==") {
+                let right = pieces[i + 1..].join("'");
+                Some(operand_after(right.trim_start().trim_start_matches('=')).map(str::to_owned))
+            } else {
+                None
+            };
+            if let Some(operand) = compared {
+                // `inputs.jobs == 'all'` is false for this event unless the input holds the jobs asked for.
+                if !asks(&operand?, inputs) {
+                    return None;
+                }
+                all = true;
+            }
             continue;
         }
         let Some(inner) = quoted.strip_prefix(',').and_then(|rest| rest.strip_suffix(',')) else {
@@ -298,19 +314,69 @@ fn names_in(text: &str, matrix: Option<&Matrix>) -> Option<(Vec<String>, bool)> 
     ((found > 0 || only_all) && found == code.matches("contains(").count()).then_some((names, all))
 }
 
+/// What the end of `text` is one operand of: a name with dots, or what is between parentheses. `None` for anything else, also
+/// where a parenthesis between quotes hides which one that is.
+fn operand_before(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    if !text.ends_with(')') {
+        let start = text.rfind(|c: char| !in_operand(c)).map_or(0, |at| at + text[at..].chars().next().map_or(1, char::len_utf8));
+        return Some(&text[start..]).filter(|name| !name.is_empty());
+    }
+    let mut open = 0_usize;
+    for (at, c) in text.char_indices().rev() {
+        match c {
+            ')' => open += 1,
+            '(' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return Some(&text[at..]);
+        }
+    }
+    None
+}
+
+/// The same for the start of `text`.
+fn operand_after(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    if !text.starts_with('(') {
+        return Some(&text[..text.find(|c: char| !in_operand(c)).unwrap_or(text.len())]).filter(|name| !name.is_empty());
+    }
+    let mut open = 0_usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => open += 1,
+            ')' => open -= 1,
+            _ => {}
+        }
+        if open == 0 {
+            return Some(&text[..=at]);
+        }
+    }
+    None
+}
+
+fn in_operand(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
 /// Whether anything written under `node` looks at the jobs asked for: the payload's, or one of `inputs`.
 fn mentions(node: &Yaml<'_>, inputs: &BTreeSet<String>) -> bool {
     let mut found = false;
-    scalars(node, &mut |text| {
-        let mut fields = BTreeSet::new();
-        payload_fields(text, &mut fields);
-        // All of the payload has the jobs too.
-        found |= fields.contains("jobs") || fields.contains(ALL_OF_IT);
-        fields.clear();
-        fields_after(text, "inputs", &mut fields);
-        found |= fields.iter().any(|name| inputs.contains(name)) || (!inputs.is_empty() && fields.contains(ALL_OF_IT));
-    });
+    scalars(node, &mut |text| found |= asks(text, inputs));
     found
+}
+
+/// The same for one text.
+fn asks(text: &str, inputs: &BTreeSet<String>) -> bool {
+    let (mut payload, mut given) = (BTreeSet::new(), BTreeSet::new());
+    payload_fields(text, &mut payload);
+    fields_after(text, "inputs", &mut given);
+    // All of the payload has the jobs too.
+    payload.contains("jobs")
+        || payload.contains(ALL_OF_IT)
+        || given.iter().any(|name| inputs.contains(name))
+        || (!inputs.is_empty() && given.contains(ALL_OF_IT))
 }
 
 /// Stands for every field, where an object isn't followed by the name of one.
@@ -394,6 +460,37 @@ mod tests {
             assert_eq!(refused(&table, "web", jobs), "jobs: names separated by commas, without spaces, or all", "{jobs:?}");
         }
         assert_eq!(refused(&table, "wbe", "all"), "no workflow takes the event wbe: use web");
+    }
+
+    /// From the review of #135: on this event `inputs.jobs` is empty, so `all` would skip the job.
+    #[test]
+    fn all_counts_only_where_the_jobs_asked_for_are_compared_with_it() {
+        let named = "contains(format(',{0},', github.event.client_payload.jobs), ',a,')";
+        let of = |all: &str| {
+            let ci = takes("ci", &format!("  a:\n    if: \"{named} || {all}\"\n    {CHECKOUT}\n"));
+            table(&[("ci.yml", &ci)]).check("ci", "all").expect("sent")
+        };
+        for all in [
+            "github.event.client_payload.jobs == 'all'",
+            "'all' == github.event.client_payload.jobs",
+            "(inputs.jobs || github.event.client_payload.jobs || 'all') == 'all'",
+            "'all' == (inputs.jobs || github.event.client_payload.jobs)",
+        ] {
+            assert_eq!(of(all), None, "{all}");
+        }
+        for all in [
+            "inputs.jobs == 'all'",
+            "'all' == inputs.jobs",
+            "(inputs.jobs || 'all') == 'all'",
+            "'all' == (inputs.jobs)",
+            "matrix.scope == 'all'",
+            "github.event.client_payload.jobs == 'all' || inputs.jobs == 'all'",
+            // The parenthesis between quotes hides where the operand starts.
+            "(github.event.client_payload.ref || ')') == 'all'",
+        ] {
+            let doubt = of(all).unwrap_or_else(|| panic!("{all}: no doubt"));
+            assert!(doubt.starts_with("can't tell whether ci runs every job for all"), "{all}: {doubt}");
+        }
     }
 
     #[test]

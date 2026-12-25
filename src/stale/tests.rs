@@ -327,9 +327,10 @@ fn the_base_is_the_first_parent_of_the_merge() {
     let merge = vec![commit(m(3)), commit("head".to_owned())];
     assert_eq!(of(merge, Some(&m(4))).expect("a base"), m(3));
     assert_eq!(of(vec![commit(m(1))], Some(&m(4))).expect("a base"), m(4));
-    assert_eq!(of(Vec::new(), Some(&m(4))).expect("a base"), m(4), "GitHub can't be read");
+    // GitHub can't be read: --base may be older than the main the run tested, so it doesn't stand in.
+    assert_eq!(of(Vec::new(), Some(&m(4))).expect_err("no base").to_string(), "HTTP 404");
     assert!(of(vec![commit(m(1))], None).is_err() && of(Vec::new(), None).is_err());
-    assert!(of(Vec::new(), Some("main\n::error::")).is_err());
+    assert!(of(vec![commit(m(1))], Some("main\n::error::")).is_err());
     assert_eq!(notice(&m(3)), format!("::notice title=tested base::{}\n", m(3)));
 }
 

@@ -132,7 +132,7 @@ cancelled, one line each naming the job and the result. Red wins over 2.")]
 report, one line each; 2 a directory or workflow can't be read, or a required check isn't posted by any job of these \
 workflows by that name: a misspelled name, a check from outside them (a GitHub App), or, when a job's check name \
 can't be read from its workflow (an expression other than a matrix value, a matrix that can't be expanded exactly, a \
-reusable workflow), one that can't be told; or whether a failure of a job that posts one, or of a job \
+reusable workflow), one that can't be told; or, with --no-dispatch, whether a dispatched run posts one; or whether a failure of a job that posts one, or of a job \
 it needs, would show can't be told, as its continue-on-error: comes from its matrix and isn't true or false there. A line that starts with `not checked:` \
 changes no exit code.")]
     Workflows {
@@ -154,6 +154,10 @@ changes no exit code.")]
         /// workflow that doesn't run there is no problem, and a line says that it wasn't checked.
         #[arg(long = "merge-queue")]
         merge_queue: bool,
+        /// No run that a `workflow_dispatch` or `repository_dispatch` starts may post a required check: it can be asked for
+        /// some jobs only, and be green without the others.
+        #[arg(long = "no-dispatch")]
+        no_dispatch: bool,
         /// The config whose `satisfied_by` names jobs that must not have a `continue-on-error:`. Defaults to
         /// `ci-verdict.toml`, and only that one may be missing: it then names none.
         #[arg(long)]
@@ -563,8 +567,8 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             Ok(if verdict.green { ExitCode::SUCCESS } else { ExitCode::from(1) })
         }
         Cmd::Gate { needs, event, workflow, repo, sha, run } => gate_cmd(needs, event, workflow, repo, sha, run),
-        Cmd::Workflows { dir, required, outside, merge_queue, config } => {
-            workflows(&dir, required, &outside, merge_queue, &evidence::vouching(config.as_deref())?)
+        Cmd::Workflows { dir, required, outside, merge_queue, no_dispatch, config } => {
+            workflows(&dir, required, &outside, merge_queue, no_dispatch, &evidence::vouching(config.as_deref())?)
         }
         Cmd::Audit { report, command } => audit_cmd(report, &command),
         Cmd::Flaky { junit, fail } => flaky_cmd(&junit, fail),
@@ -631,12 +635,14 @@ fn workflow_files(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf, String)>> 
 /// name isn't written in the workflow could be the one. So is one whose job may or may not fail the
 /// run. Lines that start with `not checked:` come last and change no exit code: one for each step of a
 /// job with a required check that may fail without failing it and, without `merge_queue`, one that names
-/// the workflows that would never report in a queue.
+/// the workflows that would never report in a queue. With `no_dispatch`, a required check that a dispatched run posts
+/// is a problem too.
 fn workflows(
     dir: &Path,
     required: Vec<String>,
     outside: &[String],
     merge_queue: bool,
+    no_dispatch: bool,
     vouching: &BTreeSet<String>,
 ) -> anyhow::Result<ExitCode> {
     ensure!(required.iter().all(|name| !name.is_empty()), "--required: a name is empty");
@@ -662,13 +668,15 @@ fn workflows(
     let (mut posted, mut unknown, mut doubts) = (BTreeSet::new(), Vec::new(), Vec::new());
     for (file, path, text) in &files {
         seen.insert(file.clone());
-        let jobs: &[String] = match by_file.get(file) {
-            Some(jobs) => jobs,
-            None => &[],
-        };
+        let jobs = by_file.get(file).map_or(&[][..], Vec::as_slice);
         let mut judged =
             workflows::problems(file, text, &required, jobs, merge_queue, &posters).with_context(|| format!("{}", path.display()))?;
         judged.problems.extend(workflows::vouching_problems(file, text, vouching)?);
+        if no_dispatch {
+            let dispatched = workflows::dispatched(file, text, &required).with_context(|| format!("{}", path.display()))?;
+            judged.problems.extend(dispatched.problems);
+            judged.unsure.extend(dispatched.unsure);
+        }
         for problem in judged.problems.iter().chain(&judged.unsure) {
             eprintln!("ci-verdict workflows: {}", escaped(problem));
         }
