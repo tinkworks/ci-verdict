@@ -1,9 +1,9 @@
 {
   "releases": "https://github.com/tinkworks/ci-verdict/releases/download",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "sha256": {
-    "x86_64-unknown-linux-musl": "704c5ad8a817da5924dbf99c878f56127d6c00a0dfda910763781f759e5cd10e",
-    "aarch64-unknown-linux-musl": "7138c4aa2b63a294fc13965b6bcf4f8598d34edafda08703e0febd6bc2e82c7a",
-    "aarch64-apple-darwin": "303cde6c2bce520e6d26b5f74b8eab90cb9cfc7112638698fcb97f2c4827ea0d"
+    "x86_64-unknown-linux-musl": "6cfd1e907bc62a1906ad13a6071713e6cbbd0564a484d2cc3f8a1719dfdf9dad",
+    "aarch64-unknown-linux-musl": "78571884a791ff6eb4d9e9e59864c425417f91e6da83fc26f445a5497174ac26",
+    "aarch64-apple-darwin": "2ee2bd914215b663833d3f67601c829f80e381c1f00091ca4eed0e7fab8eb779"
   }
 }
