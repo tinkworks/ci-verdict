@@ -12,7 +12,7 @@ use anyhow::{Context, ensure};
 use serde::Deserialize;
 
 use crate::prs::Pr;
-use crate::{stale, walltime};
+use crate::{pin, stale, walltime};
 
 /// A job of the run.
 pub(crate) struct Job {
@@ -553,6 +553,51 @@ pub(crate) fn dispatch(repo: &str, event: &str, jobs: &str, at: &str) -> anyhow:
     let asked = format!("the answer to the event {event} sent to {repo}");
     // `-f` sends the text as it is; `-F` would read one that starts with `@` as a file.
     gh(&["api", "-X", "POST", &url, "-f", &event_type, "-f", &jobs, "-f", &at], &asked).map(|_| ())
+}
+
+/// The tags whose names start with `v<version>`.
+pub(crate) fn version_refs(repo: &str, version: &str) -> anyhow::Result<Vec<pin::Ref>> {
+    pages(&format!("repos/{repo}/git/matching-refs/tags/v{version}"), &format!("the tags v{version} of {repo}"))
+        .map(|pages: Vec<Vec<_>>| pages.into_iter().flatten().collect())
+}
+
+/// The annotated tag's object `sha`.
+pub(crate) fn tag_object(repo: &str, sha: &str) -> anyhow::Result<pin::TagObject> {
+    answer(&format!("repos/{repo}/git/tags/{sha}"), &format!("the tag object {sha} of {repo}"))
+}
+
+pub(crate) fn commit(repo: &str, sha: &str) -> anyhow::Result<pin::Commit> {
+    answer(&format!("repos/{repo}/git/commits/{sha}"), &format!("the commit {sha} of {repo}"))
+}
+
+/// The files at the root of the tree `sha`.
+pub(crate) fn tree(repo: &str, sha: &str) -> anyhow::Result<pin::Tree> {
+    answer(&format!("repos/{repo}/git/trees/{sha}"), &format!("the tree {sha} of {repo}"))
+}
+
+/// The text of `binary.json` at a commit.
+pub(crate) fn binary_json(repo: &str, commit: &str) -> anyhow::Result<String> {
+    let url = format!("repos/{repo}/contents/binary.json?ref={commit}");
+    gh(&["api", "-H", "Accept: application/vnd.github.raw", &url], &format!("binary.json of {repo} at {commit}"))
+}
+
+/// Makes a child of `parent` that changes only `binary.json`, to `text`, and answers with its id. It is on no branch.
+pub(crate) fn commit_binary_json(repo: &str, parent: &pin::Commit, text: &str, message: &str) -> anyhow::Result<String> {
+    let entry = serde_json::json!({"path": "binary.json", "mode": "100644", "type": "blob", "content": text});
+    let tree = make(repo, "trees", &serde_json::json!({"base_tree": parent.tree.sha, "tree": [entry]}))?;
+    make(repo, "commits", &serde_json::json!({"message": message, "tree": tree, "parents": [parent.sha]}))
+}
+
+/// The id of the object that `body` makes among the repository's `kind` (`trees`, `commits`).
+fn make(repo: &str, kind: &str, body: &serde_json::Value) -> anyhow::Result<String> {
+    let file = temp_body(&body.to_string())?;
+    let (url, path) = (format!("repos/{repo}/git/{kind}"), file.to_string_lossy().into_owned());
+    let asked = format!("the answer to a new object in {url}");
+    let made = gh(&["api", "--method", "POST", &url, "--input", &path], &asked);
+    remove_temp_body(&file);
+    let made: pin::Id = serde_json::from_str(&made?).with_context(|| format!("gh: {asked} isn't what `gh api` prints"))?;
+    ensure!(pin::is_sha(&made.sha), "gh: {asked} names no object");
+    Ok(made.sha)
 }
 
 /// What `stale-base` reads and writes, for the workflow `workflow` and the pull requests into `branch`.
