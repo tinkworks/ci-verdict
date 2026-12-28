@@ -26,11 +26,9 @@ fn id(digit: char) -> String {
 }
 
 fn pin_json(version: &str, sums: [&str; 3]) -> String {
-    let [a, b, c] = sums;
-    let [x, y, z] = TARGETS;
-    format!(
-        "{{\n  \"releases\": \"https://example.invalid\",\n  \"version\": \"{version}\",\n  \"sha256\": {{\n    \"{x}\": \"{a}\",\n    \"{y}\": \"{b}\",\n    \"{z}\": \"{c}\"\n  }}\n}}\n"
-    )
+    let sums: Vec<String> = TARGETS.iter().zip(sums).map(|(target, sum)| format!("    \"{target}\": \"{sum}\"")).collect();
+    let sums = sums.join(",\n");
+    format!("{{\n  \"releases\": \"https://example.invalid\",\n  \"version\": \"{version}\",\n  \"sha256\": {{\n{sums}\n  }}\n}}\n")
 }
 
 fn new_pin() -> String {
