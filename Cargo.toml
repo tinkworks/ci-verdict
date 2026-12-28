@@ -39,6 +39,11 @@ path = "tests/flaky.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "pin"
+path = "tests/pin.rs"
+required-features = ["cli"]
+
+[[test]]
 name = "stale_base"
 path = "tests/stale_base.rs"
 required-features = ["cli"]

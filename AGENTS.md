@@ -21,6 +21,8 @@ Decides which CI checks a change needs, and whether they all passed.
 - `src/evidence.rs`: the evidence in a job's outputs, the pull request's commits from GitHub's event file, and whether the
   pull request left the config as it is.
 - `src/gate.rs`: the plan-less required check against GitHub's `needs` (the command's own, driven by `main.rs` with the inputs and the push range from `src/fetch.rs`).
+- `src/pin.rs`: the commit that a release's tag names, which changes only `binary.json` (`pin`). `src/fetch.rs` reads and makes it
+  with `gh`, and `tests/pin.rs` runs it with a made-up one.
 - `src/red.rs`: nextest logs and merges in, the reruns that find the broken merge out. No git.
 - `src/compile.rs`: the compile errors in a log (`-->` place, quoted names) and what blame and the patches say of them, as
   text. A suspect is not a culprit: where the log or the history doesn't settle it, it says "can't tell". No git; `src/main.rs`
@@ -88,9 +90,9 @@ next version. Do it without asking once the version is ready and has proven its 
 [RELEASING.md](RELEASING.md), which is the same in every tool, says what that takes. The workflow runs the released
 release-plan that `ci/tools.txt` pins (`scripts/pinned-binary.sh`), never the one in the tree.
 
-`binary.json` pins the release that `action.yml` and `red-main/action.yml` install. The Release workflow's
-`scripts/pin-binary.sh` (`scripts/pin.js`) makes the pinning commit with the new version and checksums, and the bump
-pull request copies it from the tag, so the pin moves with the release.
+`binary.json` pins the release that `action.yml` and `red-main/action.yml` install. The Release workflow runs
+the built `ci-verdict pin`, which makes the pinning commit with the new version and checksums, and the bump pull request
+copies it from the tag, so the pin moves with the release.
 
 ## Main is red
 

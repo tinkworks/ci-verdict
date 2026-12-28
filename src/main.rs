@@ -11,6 +11,7 @@ mod fetch;
 mod flaky;
 mod gate;
 mod kani;
+mod pin;
 mod prs;
 mod red;
 mod stale;
@@ -211,6 +212,17 @@ no workflow takes it, it can't be asked for one of the jobs, a workflow can't be
         /// The directory of workflows.
         #[arg(long, default_value = ".github/workflows")]
         dir: PathBuf,
+    },
+    /// For this tool's own release: make the commit that the tag of VERSION names, the release commit's child that changes only
+    /// `binary.json`, and print its id, also as `sha=` in the file `$GITHUB_OUTPUT` names.
+    #[command(after_help = "Reads and writes $GITHUB_REPOSITORY with `gh`. It makes no tag and moves no branch. When the tag is \
+there already, its commit is used only if it is that one. Exit codes: 0 there is a commit; 2 there is none, or it can't tell.")]
+    Pin {
+        version: String,
+        /// The full id of the commit that is released.
+        release: String,
+        /// The folder with the `.sha256` file of each archive.
+        dist: PathBuf,
     },
     /// Whether a pull request is red because main was, at the commit its run tested.
     StaleBase {
@@ -576,6 +588,7 @@ fn run(command: Cmd) -> anyhow::Result<ExitCode> {
             let request = event.zip(jobs).filter(|_| !list);
             dispatch_cmd(request.as_ref().map(|(event, jobs)| (event.as_str(), jobs.as_str())), at, repo, &dir)
         }
+        Cmd::Pin { version, release, dist } => Ok(pin_cmd(&version, &release, &dist)),
         Cmd::StaleBase { command } => stale_base_cmd(command),
         Cmd::WallTime { pulls, runs, since, from, repo, workflow, job, json } => {
             let found = match from {
@@ -2493,6 +2506,41 @@ fn origin_repo(url: &str) -> anyhow::Result<String> {
     let mut parts = path.rsplit(['/', ':']);
     let repo = parts.next().zip(parts.next()).map(|(name, owner)| format!("{owner}/{name}"));
     repo.filter(|repo| is_repo(repo)).context("the URL of the remote origin doesn't end with OWNER/REPO: give --repo")
+}
+
+/// `pin`: an error is a workflow command, so that it shows on the release run.
+fn pin_cmd(version: &str, release: &str, dist: &Path) -> ExitCode {
+    let Err(e) = pin_commit(version, release, dist) else { return ExitCode::SUCCESS };
+    eprintln!("::error::ci-verdict pin: {}", audit::message(&format!("{e:#}")));
+    ExitCode::from(2)
+}
+
+fn pin_commit(version: &str, release: &str, dist: &Path) -> anyhow::Result<()> {
+    let plain = !version.is_empty() && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+    ensure!(plain, "`{}` is not a version", escaped(version));
+    ensure!(pin::is_sha(release), "`{}` is not a full commit id", escaped(release));
+    let repo = flag_or_env(None, "GITHUB_REPOSITORY").context("$GITHUB_REPOSITORY is not set")?;
+    ensure!(is_repo(&repo), "`{}` is not OWNER/REPO", escaped(&repo));
+    let tagged = match pin::tagged(version, fetch::version_refs(&repo, version)?)? {
+        None => None,
+        Some(pin::Tagged::Commit(sha)) => Some(sha),
+        Some(pin::Tagged::Tag(object)) => Some(pin::peel(version, fetch::tag_object(&repo, &object)?)?),
+    };
+    let commit = fetch::commit(&repo, release)?;
+    let rendered = pin::render(version, dist, &fetch::binary_json(&repo, release)?)?;
+    let sha = if let Some(sha) = tagged {
+        let on = fetch::commit(&repo, &sha)?;
+        let trees = (fetch::tree(&repo, &on.tree.sha)?, fetch::tree(&repo, &commit.tree.sha)?);
+        pin::reusable(&on, &commit, trees, &fetch::binary_json(&repo, &sha)?, &rendered)
+            .with_context(|| format!("the tag v{version} is on {sha}, which can't be this release's"))?;
+        println!("tag v{version} is already on {sha}, the pinning commit of {release}");
+        sha
+    } else {
+        let sha = fetch::commit_binary_json(&repo, &commit, &rendered, &format!("Pin ci-verdict {version} in binary.json"))?;
+        println!("pinning commit {sha} of {release} made for v{version}");
+        sha
+    };
+    append_output(&format!("sha={sha}\n"))
 }
 
 /// `kani`: the harness crates the event runs, as one `kani=<crates>` line on stdout and in `$GITHUB_OUTPUT`.
