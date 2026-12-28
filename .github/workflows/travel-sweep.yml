@@ -107,9 +107,13 @@ jobs:
                 | .__typename == "UnlabeledEvent" and .actor.login == "github-actions"' >/dev/null
           }
           sweep() {
-            local n l items err
-            again=0
-            items=$(read_items) || { echo "::warning::the labels could not be read"; return 0; }
+            local n l items list err
+            again=0 unread=1
+            # Into variables: a process substitution would lose the exit code, and a failed read look like nothing due.
+            if ! items=$(read_items) || ! list=$(due <<<"$items"); then
+              echo "::warning::the labels could not be read"; return 0
+            fi
+            unread=0
             while read -r n l; do
               [ -n "$n" ] || continue
               # A claim takes the label off first. Gone means a worker has it: adding it again would start a second one.
@@ -124,7 +128,7 @@ jobs:
               add "$n" "$l" || continue
               echo "$l on #$n: added again"
               again=$((again + 1))
-            done < <(due <<<"$items")
+            done <<<"$list"
             echo "added again: $again"
           }
           if [ "$EVENT" = issues ]; then
@@ -149,6 +153,7 @@ jobs:
           for _ in 1 2 3; do
             sleep "$PAUSE"
             sweep
-            if [ "$again" -eq 0 ]; then break; fi
+            # Labels that could not be read are not "nothing is due": the next try reads them again.
+            if [ "$again" -eq 0 ] && [ "$unread" -eq 0 ]; then break; fi
           done
           exit "$failed"
