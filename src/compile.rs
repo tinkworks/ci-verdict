@@ -88,7 +88,7 @@ pub(crate) struct Blame {
     pub(crate) named: Option<Vec<Named>>,
 }
 
-/// What is known of the errors of one log.
+/// What is known of the errors of one job: of its log, or of the logs of all jobs with its name.
 #[derive(Default)]
 pub(crate) struct Errors {
     pub(crate) blames: Vec<Blame>,
@@ -96,7 +96,7 @@ pub(crate) struct Errors {
     pub(crate) more: usize,
 }
 
-/// What is known of the errors of every log, in the order of the logs.
+/// What is known of the errors of every job, in the order of `red::by_job`.
 #[derive(Default)]
 pub(crate) struct Compile {
     /// The commit whose lines the errors point to.

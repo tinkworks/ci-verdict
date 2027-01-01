@@ -273,7 +273,7 @@ there already, its commit is used only if it is that one. Exit codes: 0 there is
         logged_at: Option<String>,
         #[arg(long)]
         workflow: Option<String>,
-        /// The log of one failed job, as JOB=FILE. JOB is the workflow's `job` input.
+        /// The log of one failed job, as JOB=FILE. JOB is the workflow's `job` input. Logs with the same JOB are joined.
         #[arg(long = "log", value_name = "JOB=FILE", required_unless_present = "fetch")]
         logs: Vec<String>,
         /// What `gh pr list --state merged --json number,mergeCommit,statusCheckRollup` printed, in a file: says how each
@@ -2955,13 +2955,14 @@ fn how_they_passed(
     changes: &red::Changes,
     compile: &compile::Compile,
 ) -> anyhow::Result<()> {
-    for log in logs {
-        ensure!(prs::knows(prs, &log.job), "no pull request has a check named `{}`", escaped(&log.job));
+    let jobs = red::by_job(logs);
+    for (job, _) in &jobs {
+        ensure!(prs::knows(prs, job), "no pull request has a check named `{}`", escaped(job));
     }
     ensure!(merges.iter().any(|m| prs::merged_as(prs, &m.sha).is_some()), "no pull request is in the range, so list more of them");
     let mut oldest: Option<&str> = None;
     for pr in merges.iter().filter_map(|m| prs::merged_as(prs, &m.sha)) {
-        for (_, ran) in logs.iter().flat_map(|log| pr.ran(&log.job)) {
+        for (_, ran) in jobs.iter().flat_map(|(job, _)| pr.ran(job)) {
             if let prs::Ran::Passed(started) = ran {
                 ensure!(prs::is_time(started), "pull request {}: a check that passed has no start time", pr.number);
                 oldest = Some(oldest.map_or(started, |o| o.min(started)));
@@ -2969,21 +2970,22 @@ fn how_they_passed(
         }
     }
     let main = oldest.map(|time| landed(dir, head, time)).transpose()?.unwrap_or_default();
-    let failed: Vec<Vec<String>> = logs.iter().map(|log| red::failed_functions(&log.text)).collect();
+    let functions = |logs: &Vec<&red::Log>| logs.iter().flat_map(|log| red::failed_functions(&log.text)).collect::<BTreeSet<_>>();
+    let failed: Vec<Vec<String>> = jobs.iter().map(|(_, logs)| functions(logs).into_iter().collect()).collect();
     let order: Vec<String> = merges.iter().map(|m| m.sha.clone()).collect();
     for (at, merge) in merges.iter_mut().enumerate() {
         let Some(pr) = prs::merged_as(prs, &merge.sha) else {
             merge.notes.push("not the merge of a pull request in the list".to_owned());
             continue;
         };
-        for (i, (log, failed)) in logs.iter().zip(&failed).enumerate() {
-            let ran = pr.ran(&log.job);
+        for (i, ((name, _), failed)) in jobs.iter().zip(&failed).enumerate() {
+            let ran = pr.ran(name);
             if ran.is_empty() {
-                merge.notes.push(format!("pull request {} has no check named `{}`", pr.number, log.job));
+                merge.notes.push(format!("pull request {} has no check named `{name}`", pr.number));
             }
             let several = ran.len() > 1;
             for (workflow, ran) in ran {
-                let job = if several { format!("`{}` of {}", log.job, escaped(workflow)) } else { format!("`{}`", log.job) };
+                let job = if several { format!("`{name}` of {}", escaped(workflow)) } else { format!("`{name}`") };
                 let what = match ran {
                     prs::Ran::Ended("") => "hadn't finished".to_owned(),
                     prs::Ran::Ended(how) => format!("didn't pass ({})", escaped(&how.to_lowercase())),
@@ -3060,7 +3062,9 @@ fn compile_errors(
     merges: &[red::Commit],
     logs: &[red::Log],
 ) -> compile::Compile {
-    let parsed: Vec<_> = logs.iter().map(|log| compile::diagnostics(&log.text)).collect();
+    // The empty line ends an error that the log before it stops in.
+    let joined = |logs: &[&red::Log]| logs.iter().map(|log| log.text.as_str()).collect::<Vec<_>>().join("\n\n");
+    let parsed: Vec<_> = red::by_job(logs).iter().map(|(_, logs)| compile::diagnostics(&joined(logs))).collect();
     let names: BTreeSet<String> = parsed.iter().flat_map(|(found, _)| found).flat_map(|d| d.names.iter().cloned()).collect();
     let definitions = if names.is_empty() {
         Some(Default::default())

@@ -735,7 +735,7 @@ fn main_cannot_decide_without_something_to_go_on() {
         ("no =", vec!["main", "--base", base, "--log", "rust.log"]),
         ("no job", vec!["main", "--base", base, "--log", "=rust.log"]),
         ("no file", vec!["main", "--base", base, "--log", "rust="]),
-        ("same job twice", vec!["main", "--base", base, "--log", ok, "--log", "rust=empty.log"]),
+        ("one of two logs of a job is empty", vec!["main", "--base", base, "--log", ok, "--log", "rust=empty.log"]),
         ("unknown base", vec!["main", "--base", "no-such-commit", "--log", ok]),
         ("unknown head", vec!["main", "--base", base, "--head", "no-such-commit", "--log", ok]),
         ("base is not an ancestor", vec!["main", "--base", head, "--head", base, "--log", ok]),
@@ -1602,6 +1602,29 @@ fn main_fetch_reads_every_page_of_the_jobs() {
     assert!(calls.contains("--paginate") && calls.contains("actions/runs/123/jobs"), "{calls}");
     assert_eq!(calls.matches("actions/jobs/111/logs").count(), 1, "{calls}");
     assert_eq!(calls.matches("actions/jobs/222/logs").count(), 1, "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn main_fetch_joins_the_logs_of_jobs_with_one_name() {
+    // The halves of a matrix, when the tests of one failed and the other didn't compile.
+    let world = fetch_world("fetch_same_name", &["111 rust\n222 rust\n"], "", false, &[("111", RED_LOG), ("222", PAIR_LOG)]);
+    std::fs::write(world.fake.join("greens"), format!("{}\n", world.ids[0])).expect("write");
+    std::fs::write(world.fake.join("prs.json"), merged_prs_json(&world.ids, &["rust"])).expect("write");
+    let url = format!("file://{}", world.server.display());
+    let (code, out, err) = fetch_run(
+        &world,
+        &["main", "--fetch", "123", "--repo", "o/r", "--branch", "main", "--sha", &world.ids[4], "--github-url", &url],
+        &[],
+    );
+    assert_eq!((code, err.as_str()), (Some(0), ""), "{out}");
+    assert!(out.matches("### rust\n").count() == 1 && out.contains("2 failed jobs have this name"), "{out}");
+    let job = format!("gh workflow run ci.yml -f job=rust -f ref={}", world.ids[2]);
+    assert!(out.contains(&format!("{job} -f test='binary_id(=fx::cli) & test(=aborts)'")), "{out}");
+    assert!(out.contains(&format!("```bash\n{job}\n```")), "the half that didn't compile: {out}");
+    assert!(out.contains("\n- `error[E0004]` at `app/src/lib.rs:4`:"), "{out}");
+    // Each merge says once how the job passed.
+    assert_eq!(out.matches("  - on pull request ").count(), 4, "{out}");
 }
 
 #[cfg(unix)]

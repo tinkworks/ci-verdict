@@ -24,6 +24,19 @@ pub(crate) struct Log {
     pub(crate) text: String,
 }
 
+/// The logs of each job name, in the order the names first come. Jobs share a name when one start of it runs them all, as
+/// the halves of a matrix can.
+pub(crate) fn by_job(logs: &[Log]) -> Vec<(&str, Vec<&Log>)> {
+    let mut jobs: Vec<(&str, Vec<&Log>)> = Vec::new();
+    for log in logs {
+        match jobs.iter_mut().find(|(job, _)| *job == log.job) {
+            Some((_, same)) => same.push(log),
+            None => jobs.push((&log.job, vec![log])),
+        }
+    }
+    jobs
+}
+
 #[derive(PartialEq, Eq, Hash)]
 struct Failure {
     binary: String,
@@ -267,10 +280,19 @@ pub(crate) fn short(sha: &str) -> &str {
     &sha[..7.min(sha.len())]
 }
 
-/// What one log says, as paragraphs, and the commands to run: one for each failed test, and one for
-/// the whole job if something else may have failed. A run that stopped early can hide a failure:
-/// nextest doesn't list a test that was waiting for its retry.
-fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String> {
+/// What one log says.
+struct Findings {
+    /// As paragraphs.
+    notes: Vec<String>,
+    /// The filter of each failed test.
+    tests: Vec<String>,
+    /// Something else may have failed, so the whole job has to run again.
+    whole_job: bool,
+}
+
+/// What one log says failed. A run that stopped early can hide a failure: nextest doesn't list a test that was waiting for
+/// its retry.
+fn findings(text: &str) -> Result<Findings, String> {
     let (runs, cargo_test_failed) = runs(text)?;
     let mut notes = Vec::new();
     if cargo_test_failed {
@@ -286,17 +308,15 @@ fn findings(text: &str, job: &str) -> Result<(Vec<String>, Vec<String>), String>
     }
     let mut seen = HashSet::new();
     let failed = runs.iter().flat_map(|run| &run.failed).filter(|test| seen.insert(*test));
-    let mut commands: Vec<String> = failed.map(|test| format!("{job} -f test={}", quote(&filter(test)))).collect();
-    if commands.is_empty() && notes.is_empty() {
+    let tests: Vec<String> = failed.map(filter).collect();
+    if tests.is_empty() && notes.is_empty() {
         notes.push("The tests passed in this log, so the job failed outside them.".to_owned());
     }
-    if commands.is_empty() {
+    if tests.is_empty() {
         notes.extend(failed_steps(text));
     }
-    if commands.is_empty() || cargo_test_failed || runs.iter().any(|run| !run.is_complete()) {
-        commands.push(job.to_owned());
-    }
-    Ok((notes, commands))
+    let whole_job = tests.is_empty() || cargo_test_failed || runs.iter().any(|run| !run.is_complete());
+    Ok(Findings { notes, tests, whole_job })
 }
 
 /// The functions behind the failed tests in a log, without their modules. Empty for a log `report` refuses.
@@ -460,30 +480,63 @@ pub(crate) fn functions(names: &[&str]) -> String {
     list.join(", ")
 }
 
+/// What the logs of the jobs with one name say, as Markdown, and the commands to run, each once: one for each failed test,
+/// and one for the whole job if a log needs it. Each log is read by itself, so that the tests of one can't hide that
+/// another failed outside them.
+fn joined(logs: &[&Log], job: &str) -> anyhow::Result<(String, Vec<String>)> {
+    let mut said: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut tests: Vec<String> = Vec::new();
+    let mut whole_job = false;
+    for log in logs {
+        ensure!(!log.text.trim().is_empty(), "{}: the log is empty", log.file);
+        let found = findings(&log.text).map_err(|e| anyhow::anyhow!("{}: {e}", log.file))?;
+        whole_job |= found.whole_job;
+        tests.extend(found.tests);
+        match said.iter_mut().find(|(_, notes)| *notes == found.notes) {
+            Some((files, _)) => files.push(inert(&log.file)),
+            None => said.push((vec![inert(&log.file)], found.notes)),
+        }
+    }
+    let mut text = String::new();
+    if logs.len() > 1 {
+        let _ = writeln!(text, "\n{} failed jobs have this name. Their logs are joined here.", logs.len());
+    }
+    for (files, notes) in said.iter().filter(|(_, notes)| !notes.is_empty()) {
+        if logs.len() > 1 {
+            let _ = writeln!(text, "\nFrom {}:", files.join(", "));
+        }
+        for note in notes {
+            let _ = writeln!(text, "\n{note}");
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut commands: Vec<String> =
+        tests.iter().filter(|test| seen.insert(*test)).map(|test| format!("{job} -f test={}", quote(test))).collect();
+    if whole_job {
+        commands.push(job.to_owned());
+    }
+    Ok((text, commands))
+}
+
 /// The Markdown for the failed `logs`, given the merges after `base`, newest first. Errors when it
-/// can't tell what failed.
+/// can't tell what failed. `compile` has one entry for each of `by_job`.
 pub(crate) fn report(workflow: &str, base: &str, commits: &[Commit], logs: &[Log], compile: &Compile) -> anyhow::Result<String> {
     ensure!(!commits.is_empty(), "no merges in the range");
     ensure!(!logs.is_empty(), "no logs");
     // Bisecting: the middle merge splits the range in two.
     let middle = &commits[commits.len() / 2].sha;
-    let mut jobs = HashSet::new();
     let mut details = String::new();
     let mut on_base = String::new();
     let mut count = 0;
-    for (at, log) in logs.iter().enumerate() {
-        ensure!(!log.job.is_empty(), "{}: the job name is empty", log.file);
-        ensure!(jobs.insert(&log.job), "{}: the job `{}` is given twice", log.file, log.job);
-        ensure!(!log.text.trim().is_empty(), "{}: the log is empty", log.file);
-        let job = format!("gh workflow run {} -f job={} -f ref=", quote(workflow), quote(&log.job));
+    for (at, (name, logs)) in by_job(logs).into_iter().enumerate() {
+        ensure!(!name.is_empty(), "{}: the job name is empty", logs[0].file);
+        let job = format!("gh workflow run {} -f job={} -f ref=", quote(workflow), quote(name));
         // Not the failed test alone: it may be newer than the base.
         let _ = writeln!(on_base, "{job}{base}");
-        let (notes, commands) = findings(&log.text, &format!("{job}{middle}")).map_err(|e| anyhow::anyhow!("{}: {e}", log.file))?;
+        let (said, commands) = joined(&logs, &format!("{job}{middle}"))?;
         count += commands.len();
-        let _ = writeln!(details, "\n### {}", log.job);
-        for note in notes {
-            let _ = writeln!(details, "\n{note}");
-        }
+        let _ = writeln!(details, "\n### {name}");
+        details += &said;
         for command in commands {
             let _ = writeln!(details, "\n```bash\n{command}\n```");
         }
@@ -1042,7 +1095,44 @@ mod tests {
     fn jobs_come_in_the_order_given_and_each_is_listed_once() {
         let out = report("ci.yml", BASE, &commits(1), &[log("rust", ANSI), log("policy", "x")]).expect("report");
         assert!(out.find("job=rust").expect("rust") < out.find("job=policy").expect("policy"), "{out}");
-        assert!(report("ci.yml", BASE, &commits(1), &[log("rust", ANSI), log("rust", ANSI)]).is_err());
+    }
+
+    #[test]
+    fn jobs_with_one_name_get_one_entry_with_the_failures_of_all() {
+        let of = |logs: &[Log]| report("ci.yml", BASE, &commits(3), logs).expect("report");
+        let half = |file: &str, text: &str| Log { job: "rust".into(), file: file.into(), text: text.into() };
+        let (x, y) = (synthetic(1, &[FAIL_X]), synthetic(1, &[FAIL_Y]));
+        // Another job between them doesn't keep them apart.
+        let out = of(&[half("job 1", &x), log("policy", "x"), half("job 2", &y)]);
+        assert_eq!(out.matches("### rust\n").count(), 1, "{out}");
+        assert_eq!(out.matches(&format!("-f job=rust -f ref={BASE}\n")).count(), 1, "{out}");
+        assert!(out.contains("2 failed jobs have this name") && !out.contains("From"), "{out}");
+        let rust = out.split_once("### rust\n").expect("rust").1.split_once("### policy").expect("policy comes second").0;
+        assert!(rust.contains("test(=t::x)") && rust.contains("test(=t::y)") && reruns(rust) == 2, "{out}");
+        // A test that failed in both is one command.
+        assert_eq!(reruns(&of(&[half("job 1", &x), half("job 2", &x)])), 1);
+        assert!(!of(&[half("job 1", &x)]).contains("have this name"));
+    }
+
+    #[test]
+    fn a_job_that_failed_outside_the_tests_is_not_hidden_by_one_of_the_same_name() {
+        let half = |file: &str, text: &str| Log { job: "rust".into(), file: file.into(), text: text.into() };
+        let whole = format!("```bash\ngh workflow run ci.yml -f job=rust -f ref={}\n```", commits(1)[0].sha);
+        let (tests, broken) = (synthetic(1, &[FAIL_X]), "error: boom\n##[error]Process completed with exit code 101.\n");
+        for logs in [[half("job 1", &tests), half("job 2", broken)], [half("job 2", broken), half("job 1", &tests)]] {
+            let out = report("ci.yml", BASE, &commits(1), &logs).expect("report");
+            assert!(out.contains("test(=t::x)") && out.contains(&whole) && reruns(&out) == 2, "{out}");
+            assert!(out.contains("\nFrom `job 2`:\n\nNo test result") && out.contains("    error: boom"), "{out}");
+        }
+        // When both say the same it is said once.
+        let out = report("ci.yml", BASE, &commits(1), &[half("job 1", broken), half("job 2", broken)]).expect("report");
+        assert!(out.contains("\nFrom `job 1`, `job 2`:\n") && out.matches("error: boom").count() == 1, "{out}");
+        assert!(out.contains(&whole) && reruns(&out) == 1, "{out}");
+        // One that can't be read is still an error, which names it.
+        for bad in [" \n", "     Summary [   0.1s] 3 tests run: 2 passed, 1 failed, 0 skipped\n"] {
+            let err = report("ci.yml", BASE, &commits(1), &[half("job 1", &tests), half("job 2", bad)]).expect_err("unreadable");
+            assert!(err.to_string().starts_with("job 2: "), "{err}");
+        }
     }
 
     #[test]
