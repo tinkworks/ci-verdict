@@ -455,6 +455,9 @@ gh run view --job <job id> --log-failed > rust.log
 ci-verdict main --base <last green sha> --log rust=rust.log
 ```
 
+Logs given with the same `JOB` are joined into one entry, with the failed tests of all of them: the parts of a matrix can share a
+name, and one start of it runs them all.
+
 It prints the merges since that commit, and first the `gh workflow run` command that reruns the failed job on that
 commit: if it fails there too, something outside the repository changed, or a merge changed the workflow itself. Then, for each failed
 nextest test, it prints the command that reruns it alone at the middle merge. The workflow needs `job`, `ref` and `test` inputs. The report then gives the `--base` and
@@ -463,7 +466,7 @@ nextest test, it prints the command that reruns it alone at the middle merge. Th
 A merge that adds a function with the name of a failed test says so. It may not be the one to blame: the code the test
 checks may have changed in another merge.
 
-When the log has compile errors (`error[E0004]: ...` followed by `--> path:line:col`; the first five of a log are read), each
+When the log has compile errors (`error[E0004]: ...` followed by `--> path:line:col`; the first five of a job are read), each
 merge says what it did to them, and the job's section ties the error to merges in two ways. A merge named is a suspect, not
 a culprit: two merges that each build alone can break the build together, and the report says "not the same merge" when the
 two ways name different ones.
